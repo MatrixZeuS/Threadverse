@@ -2,10 +2,13 @@ import type {
   ActualProvider,
   FollowUpTurn,
   InputMode,
+  SearchScope,
+  SearchTimeRange,
   SummaryLanguage,
   SummaryOptions,
   ThreadImage,
   ThreadSummary,
+  WebSearchResponse,
 } from '../types/thread';
 
 export class ApiClientError extends Error {
@@ -199,4 +202,30 @@ export async function askFollowUpViaServer(params: {
   }
 
   return (await res.json()) as AskResponse;
+}
+
+export async function searchWebViaServer(params: {
+  query: string;
+  scope: SearchScope;
+  timeRange: SearchTimeRange;
+  language: SummaryLanguage;
+  signal?: AbortSignal;
+}): Promise<WebSearchResponse> {
+  const res = await fetch('/api/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: params.signal,
+    body: JSON.stringify({
+      query: params.query,
+      scope: params.scope,
+      timeRange: params.timeRange,
+      language: params.language,
+    }),
+  });
+
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+
+  return (await res.json()) as WebSearchResponse;
 }

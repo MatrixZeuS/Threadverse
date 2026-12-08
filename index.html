@@ -3,27 +3,70 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Threadwise — Structured Thread Summarizer</title>
+    <title>Threadwise - Skip to the answer</title>
     <meta
       name="description"
-      content="Turn long online discussion threads into structured, explorable summaries with consensus, disagreements, best answers, and verified quotes."
+      content="Paste a long discussion thread or link and get the verified answer, consensus, disagreements, and follow-up Q&amp;A in seconds. No account needed."
     />
-    <meta property="og:title" content="Threadwise — Structured Thread Summarizer" />
+    <meta name="theme-color" content="#0A0B0D" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Threadwise" />
+    <meta property="og:title" content="Threadwise - Skip to the answer" />
     <meta
       property="og:description"
-      content="Turn long online discussion threads into structured, explorable summaries with consensus, disagreements, best answers, and verified quotes."
+      content="Paste a long discussion thread or link and get the verified answer, consensus, disagreements, and follow-up Q&amp;A in seconds. No account needed."
     />
-    <meta property="og:type" content="website" />
+    <meta property="og:image" content="/assets/aistudio/image_681357a1.png" />
+    <meta property="og:image:alt" content="Threadwise logo" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Threadwise - Skip to the answer" />
+    <meta
+      name="twitter:description"
+      content="Paste a long discussion thread or link and get the verified answer, consensus, disagreements, and follow-up Q&amp;A in seconds. No account needed."
+    />
+    <meta name="twitter:image" content="/assets/aistudio/image_681357a1.png" />
+    <link rel="icon" type="image/png" href="/assets/aistudio/image_681357a1.png" />
+    <link rel="apple-touch-icon" href="/assets/aistudio/image_681357a1.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400..600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "Threadwise",
+        "applicationCategory": "ProductivityApplication",
+        "operatingSystem": "All",
+        "description": "Turn long online discussion threads into structured, verifiable summaries with consensus, disagreements, verified quotes, and follow-up Q&A.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    </script>
+    <script
+      defer
+      src="https://cdn.jsdelivr.net/npm/gsap@3.12.7/dist/gsap.min.js"
+    ></script>
+    <script
+      defer
+      src="https://cdn.jsdelivr.net/npm/gsap@3.12.7/dist/ScrollTrigger.min.js"
+    ></script>
   </head>
-  <body class="bg-[#F6F7F8] text-[#11161A] dark:bg-[#0E1113] dark:text-[#F2F5F7] antialiased selection:bg-[#FF4500]/20">
-    <div id="root"></div>
+  <body class="bg-[#F7F8FA] text-[#0F1419] dark:bg-[#0A0B0D] dark:text-[#EFF3F6] antialiased selection:bg-[#5B5BF0]/25 overflow-x-clip">
+    <div id="root">
+      <noscript>
+        <div style="min-height:100vh;background:#0A0B0D;color:#FFFFFF;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:32px;font-family:Inter,-apple-system,BlinkMacSystemFont,sans-serif;">
+          <h1 style="font-size:clamp(56px,8vw,120px);font-weight:700;letter-spacing:-0.048em;line-height:0.98;margin:0;">Read less.<br />Know more.</h1>
+          <p style="font-size:22px;color:#A1A9B1;margin:20px 0 28px;max-width:540px;">Paste a long thread. Get the answer.</p>
+          <a href="/app" style="display:inline-flex;align-items:center;justify-content:center;padding:14px 32px;border-radius:9999px;background:#FFFFFF;color:#0A0B0D;font-weight:600;font-size:16px;text-decoration:none;">Try Threadwise</a>
+        </div>
+      </noscript>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

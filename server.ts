@@ -5,7 +5,13 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
-import type { SummaryLanguage, SummaryLength, ThreadImage } from './src/types/thread.ts';
+import type {
+  SearchScope,
+  SearchTimeRange,
+  SummaryLanguage,
+  SummaryLength,
+  ThreadImage,
+} from './src/types/thread.ts';
 import {
   estimateCommentCount,
   extractImageUrlsFromText,
@@ -23,8 +29,11 @@ import {
 import {
   AiServiceError,
   askFollowUpServer,
+  hasAnyAiProvider,
+  hasAnySearchProvider,
   readServerAiConfig,
   summarizeThreadServer,
+  webSearchServer,
 } from './server/aiService.ts';
 
 const VALID_LENGTHS = new Set<SummaryLength>(['Brief', 'Normal', 'Detailed']);
@@ -34,6 +43,20 @@ const VALID_LANGUAGES = new Set<SummaryLanguage>([
   'Kannada',
   'Tamil',
   'Telugu',
+]);
+const VALID_SEARCH_SCOPES = new Set<SearchScope>([
+  'all',
+  'discussions',
+  'news',
+  'tech',
+  'shopping',
+]);
+const VALID_TIME_RANGES = new Set<SearchTimeRange>([
+  'any',
+  'day',
+  'week',
+  'month',
+  'year',
 ]);
 
 function isAllowedOrigin(req: Request): boolean {
@@ -286,11 +309,21 @@ export function createApp() {
   app.post('/api/summarize', async (req: Request, res: Response) => {
     const wantsSse = Boolean(req.headers.accept?.includes('text/event-stream'));
     let sseOpen = false;
+    let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+
+    const clearKeepAlive = () => {
+      if (keepAliveTimer !== null) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
+      }
+    };
 
     const sendSse = (eventName: string, data: unknown) => {
       if (!sseOpen || res.writableEnded) return;
       res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
     };
+
+    res.on('close', clearKeepAlive);
 
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
@@ -321,7 +354,7 @@ export function createApp() {
       const focus = typeof body.focus === 'string' ? body.focus.trim().slice(0, 300) : '';
 
       const config = readServerAiConfig();
-      if (!config.geminiApiKey && !config.nvidiaApiKey) {
+      if (!hasAnyAiProvider(config)) {
         res.status(503).json({
           error: "This app isn't configured yet. The owner needs to set the API keys on the server.",
         });
@@ -341,6 +374,11 @@ export function createApp() {
         res.setHeader('Connection', 'keep-alive');
         res.flushHeaders?.();
         sseOpen = true;
+        keepAliveTimer = setInterval(() => {
+          if (sseOpen && !res.writableEnded) {
+            res.write(': keep-alive\n\n');
+          }
+        }, 10_000);
       }
 
       let sourceText = '';
@@ -387,12 +425,14 @@ export function createApp() {
       };
 
       if (sseOpen) {
+        clearKeepAlive();
         sendSse('result', payload);
         res.end();
       } else {
         res.json(payload);
       }
     } catch (err) {
+      clearKeepAlive();
       const sendErr = (status: number, message: string, code?: string) => {
         if (sseOpen) {
           sendSse('error', { error: message, code, status });
@@ -419,6 +459,8 @@ export function createApp() {
         err instanceof Error ? err.message : String(err),
       );
       sendErr(500, 'Something went wrong while summarizing. Try again.');
+    } finally {
+      clearKeepAlive();
     }
   });
 
@@ -441,7 +483,7 @@ export function createApp() {
       }
 
       const config = readServerAiConfig();
-      if (!config.geminiApiKey && !config.nvidiaApiKey) {
+      if (!hasAnyAiProvider(config)) {
         res.status(503).json({
           error: "This app isn't configured yet. The owner needs to set the API keys on the server.",
         });
@@ -491,6 +533,65 @@ export function createApp() {
       );
       res.status(500).json({
         error: 'Something went wrong while answering that question. Try again.',
+      });
+    }
+  });
+
+  app.post('/api/search', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawQuery = typeof body.query === 'string' ? body.query.trim() : '';
+      if (!rawQuery) {
+        res.status(400).json({ error: 'Enter a search query first.' });
+        return;
+      }
+
+      const scope: SearchScope = VALID_SEARCH_SCOPES.has(body.scope as SearchScope)
+        ? (body.scope as SearchScope)
+        : 'all';
+      const timeRange: SearchTimeRange = VALID_TIME_RANGES.has(body.timeRange as SearchTimeRange)
+        ? (body.timeRange as SearchTimeRange)
+        : 'any';
+      const language: SummaryLanguage = VALID_LANGUAGES.has(body.language as SummaryLanguage)
+        ? (body.language as SummaryLanguage)
+        : 'English';
+
+      const config = readServerAiConfig();
+      if (!hasAnySearchProvider(config)) {
+        res.status(503).json({
+          error: "This app isn't configured yet. The owner needs to set the API keys on the server.",
+        });
+        return;
+      }
+
+      const decision = limiter.checkSearch(getClientIp(req));
+      if (!decision.allowed) {
+        res.status(429).json({ error: decision.message });
+        return;
+      }
+
+      const result = await webSearchServer({
+        query: rawQuery.slice(0, 300),
+        scope,
+        timeRange,
+        language,
+        config,
+      });
+
+      res.json(result);
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res
+          .status(err.statusCode)
+          .json(err.code ? { error: err.message, code: err.code } : { error: err.message });
+        return;
+      }
+      console.error(
+        '[Threadwise] Unexpected /api/search error:',
+        err instanceof Error ? err.message : String(err),
+      );
+      res.status(500).json({
+        error: 'Something went wrong while searching. Try again.',
       });
     }
   });

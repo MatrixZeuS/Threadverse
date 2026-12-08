@@ -1,8 +1,13 @@
-export type ActualProvider = 'Gemini' | 'NVIDIA';
+export type ActualProvider = 'Gemini' | 'Groq' | 'OpenRouter' | 'NVIDIA';
+
+export type AppView = 'search' | 'summarize' | 'saved' | 'bookmarks';
 
 export type InputMode = 'text' | 'link';
 export type SummaryLength = 'Brief' | 'Normal' | 'Detailed';
 export type SummaryLanguage = 'English' | 'Hindi' | 'Kannada' | 'Tamil' | 'Telugu';
+
+export type SearchScope = 'all' | 'discussions' | 'news' | 'tech' | 'shopping';
+export type SearchTimeRange = 'any' | 'day' | 'week' | 'month' | 'year';
 
 export type ThreadType = 'question' | 'discussion' | 'recommendations' | 'news' | 'rant';
 export type Sentiment = 'positive' | 'mixed' | 'negative';
@@ -103,6 +108,7 @@ export interface HistoryEntry {
   images?: ThreadImage[];
   pinned?: boolean;
   checkedActions?: number[];
+  notes?: string;
   result: ThreadSummary;
   provider: ActualProvider;
   options: SummaryOptions;
@@ -112,4 +118,68 @@ export interface HistoryEntry {
 export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
+}
+
+export interface GroundedSource {
+  id: number;
+  title: string;
+  url: string;
+  domain: string;
+  isDirect: boolean;
+}
+
+export interface WebSearchResult {
+  id: string;
+  title: string;
+  url: string;
+  googleUrl: string;
+  domain: string;
+  displayPath: string;
+  snippet: string;
+  content?: string;
+  publishedHint?: string;
+  isDirect: boolean;
+  isDiscussion: boolean;
+  sourceIndex?: number;
+}
+
+export interface PeopleAlsoAskItem {
+  question: string;
+  answer: string;
+}
+
+export type SearchProvider = ActualProvider | 'Tavily' | 'Web Index';
+
+export interface WebSearchResponse {
+  query: string;
+  scope: SearchScope;
+  timeRange: SearchTimeRange;
+  overview: string;
+  keyFacts: string[];
+  results: WebSearchResult[];
+  sources: GroundedSource[];
+  peopleAlsoAsk: PeopleAlsoAskItem[];
+  relatedQueries: string[];
+  searchQueriesUsed: string[];
+  googleSearchUrl: string;
+  provider: SearchProvider;
+  grounded: boolean;
+  durationMs: number;
+}
+
+export interface BookmarkItem {
+  id: string;
+  title: string;
+  url: string;
+  domain: string;
+  snippet?: string;
+  savedAt: string;
+  sourceKind: 'search' | 'thread' | 'extracted';
+  isDirect: boolean;
+}
+
+export interface SearchHistoryItem {
+  query: string;
+  scope: SearchScope;
+  searchedAt: string;
 }

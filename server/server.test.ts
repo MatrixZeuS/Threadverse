@@ -15,17 +15,34 @@ import {
   LinkValidationError,
   validateSafeHttpUrl,
 } from '../server/linkFetcher.ts';
-import { RateLimiter } from '../server/rateLimiter.ts';
+import { RateLimiter, SEARCHES_PER_HOUR } from '../server/rateLimiter.ts';
 import {
   AiServiceError,
   askFollowUpServer,
+  BACKUP_GROQ_MODEL,
+  clearNvidiaModelCooldowns,
   createGeminiCaller,
+  createGroqCaller,
   createNvidiaCaller,
+  createOpenRouterCaller,
+  createOpenRouterSearchCaller,
   createServerModelCaller,
   DEFAULT_GEMINI_MODEL,
+  DEFAULT_GROQ_BASE_URL,
+  DEFAULT_GROQ_MODEL,
   DEFAULT_NVIDIA_MODEL,
+  DEFAULT_OPENROUTER_BASE_URL,
+  DEFAULT_OPENROUTER_MODEL,
+  FALLBACK_GEMINI_MODEL,
+  FAST_BACKUP_NVIDIA_MODEL,
+  fetchTavilySearch,
+  hasAnySearchProvider,
   readServerAiConfig,
+  SEARCH_MONTHLY_LIMIT_MESSAGE,
+  SEARCH_NO_RESULTS_MESSAGE,
   summarizeThreadServer,
+  TAVILY_SEARCH_ENDPOINT,
+  webSearchServer,
   type ServerAiConfig,
 } from '../server/aiService.ts';
 import { createApp } from '../server.ts';
@@ -566,9 +583,15 @@ test('summarizeThreadServer runs quote and mention checks on server and retries 
 
 test('Express app rejects cross-origin API requests with 403 and unconfigured server with 503', async () => {
   const prevGem = process.env.GEMINI_API_KEY;
+  const prevGroq = process.env.GROQ_API_KEY;
   const prevNv = process.env.NVIDIA_API_KEY;
+  const prevOr = process.env.OPENROUTER_API_KEY;
+  const prevTavily = process.env.TAVILY_API_KEY;
   delete process.env.GEMINI_API_KEY;
+  delete process.env.GROQ_API_KEY;
   delete process.env.NVIDIA_API_KEY;
+  delete process.env.OPENROUTER_API_KEY;
+  delete process.env.TAVILY_API_KEY;
 
   const app = createApp();
   const server = http.createServer(app);
@@ -613,10 +636,937 @@ test('Express app rejects cross-origin API requests with 403 and unconfigured se
       body: JSON.stringify({ url: 'javascript:alert(1)' }),
     });
     assert.equal(prefetchEmpty.status, 400);
+
+    // /api/search rejects cross-origin, empty queries, and unconfigured keys
+    const searchCors = await fetch(`${base}/api/search`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil-site.example',
+      },
+      body: JSON.stringify({ query: 'ergonomic chairs' }),
+    });
+    assert.equal(searchCors.status, 403);
+
+    const searchEmpty = await fetch(`${base}/api/search`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+      },
+      body: JSON.stringify({ query: '   ' }),
+    });
+    assert.equal(searchEmpty.status, 400);
+
+    const searchNoKeys = await fetch(`${base}/api/search`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+      },
+      body: JSON.stringify({ query: 'best desk chairs' }),
+    });
+    assert.equal(searchNoKeys.status, 503);
   } finally {
     server.close();
     if (prevGem !== undefined) process.env.GEMINI_API_KEY = prevGem;
+    if (prevGroq !== undefined) process.env.GROQ_API_KEY = prevGroq;
     if (prevNv !== undefined) process.env.NVIDIA_API_KEY = prevNv;
+    if (prevOr !== undefined) process.env.OPENROUTER_API_KEY = prevOr;
+    if (prevTavily !== undefined) process.env.TAVILY_API_KEY = prevTavily;
   }
 });
+
+test('RateLimiter.checkSearch enforces per-IP hourly and global daily caps', () => {
+  assert.equal(SEARCHES_PER_HOUR, 10);
+  const hourlyLimiter = new RateLimiter(200);
+  const now = 1_700_000_000_000;
+  for (let i = 0; i < SEARCHES_PER_HOUR; i++) {
+    assert.equal(hourlyLimiter.checkSearch('1.2.3.4', now + i * 10).allowed, true);
+  }
+  const perIpBlocked = hourlyLimiter.checkSearch('1.2.3.4', now + 5000);
+  assert.equal(perIpBlocked.allowed, false);
+  assert.equal(perIpBlocked.reason, 'hourly');
+  assert.equal(hourlyLimiter.checkSearch('5.6.7.8', now + 6000).allowed, true);
+
+  const dailyLimiter = new RateLimiter(2);
+  assert.equal(dailyLimiter.checkSearch('1.1.1.1', now).allowed, true);
+  assert.equal(dailyLimiter.checkSearch('2.2.2.2', now + 10).allowed, true);
+  const dailyBlocked = dailyLimiter.checkSearch('3.3.3.3', now + 20);
+  assert.equal(dailyBlocked.allowed, false);
+  assert.equal(dailyBlocked.reason, 'daily');
+});
+
+test('webSearchServer merges grounded URLs, replaces ungrounded/unsafe links with Google Search, and falls back to NVIDIA', async () => {
+  const cfg: ServerAiConfig = {
+    geminiApiKey: 'test-gemini',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    nvidiaApiKey: 'test-nvidia',
+    nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    nvidiaModel: DEFAULT_NVIDIA_MODEL,
+  };
+
+  const groundedRes = await webSearchServer({
+    query: 'ergonomic chair reddit',
+    scope: 'discussions',
+    timeRange: 'month',
+    config: cfg,
+    groundedSearchFn: async () => ({
+      text: JSON.stringify({
+        overview: 'Mesh office chairs outperform gaming chairs for posture.',
+        key_facts: ['Adjustable lumbar matters', 'Used Steelcase holds value'],
+        results: [
+          {
+            title: 'Best ergonomic chairs under $300',
+            url: 'https://www.reddit.com/r/ergonomics/comments/abc/chairs/',
+            display_source: 'reddit.com',
+            snippet: 'Community recommends refurbished Steelcase and mesh backs.',
+          },
+          {
+            title: 'Suspicious ungrounded item',
+            url: 'javascript:alert(1)',
+            display_source: 'unknownsite.example',
+            snippet: 'Should fall back safely to Google Search.',
+          },
+        ],
+        people_also_ask: [
+          { question: 'Are mesh chairs cooler?', answer: 'Yes, mesh breathes better.' },
+        ],
+        related_queries: ['steelcase leap refurbished'],
+      }),
+      chunks: [
+        {
+          web: {
+            uri: 'https://www.reddit.com/r/ergonomics/comments/abc/chairs/',
+            title: 'Best ergonomic chairs under $300 - Reddit',
+          },
+        },
+        {
+          web: {
+            uri: 'javascript:alert(2)',
+            title: 'Malicious chunk ignored',
+          },
+        },
+      ],
+      supports: [],
+      webSearchQueries: ['ergonomic chair reddit'],
+    }),
+  });
+
+  assert.equal(groundedRes.provider, 'Gemini');
+  assert.equal(groundedRes.grounded, true);
+  assert.equal(groundedRes.sources.length, 1);
+  assert.equal(groundedRes.results[0].isDirect, true);
+  assert.equal(groundedRes.results[0].isDiscussion, true);
+  assert.equal(
+    groundedRes.results[0].url,
+    'https://www.reddit.com/r/ergonomics/comments/abc/chairs/',
+  );
+  assert.equal(groundedRes.results[1].isDirect, false);
+  assert.ok(groundedRes.results[1].url.startsWith('https://www.google.com/search?q='));
+
+  // NVIDIA fallback when Gemini fails
+  const fallbackRes = await webSearchServer({
+    query: 'vite 8 release',
+    config: cfg,
+    groundedSearchFn: async () => {
+      throw new Error('503 service unavailable');
+    },
+    nvidiaCaller: async () =>
+      JSON.stringify({
+        overview: 'Vite 8 focuses on build speed.',
+        key_facts: ['Fast bundler'],
+        results: [
+          {
+            title: 'Vite 8 announcement',
+            url: 'https://hallucinated.example/vite-8',
+            display_source: 'vite.dev',
+            snippet: 'Summary of release notes.',
+          },
+        ],
+        people_also_ask: [],
+        related_queries: ['vite 8 migration guide'],
+      }),
+  });
+
+  assert.equal(fallbackRes.provider, 'NVIDIA');
+  assert.equal(fallbackRes.grounded, false);
+  assert.equal(fallbackRes.results[0].isDirect, false);
+  assert.ok(fallbackRes.results[0].url.startsWith('https://www.google.com/search?q='));
+});
+
+test('readServerAiConfig and createNvidiaCaller recover when NVIDIA_BASE_URL contains a model slug or swapped URL', async () => {
+  const modelInBaseUrl = readServerAiConfig({
+    NVIDIA_API_KEY: 'nv-key',
+    NVIDIA_BASE_URL: 'nvidia/nemotron-3-ultra-550b-a55b',
+    NVIDIA_MODEL: '',
+  });
+  assert.equal(modelInBaseUrl.nvidiaBaseUrl, 'https://integrate.api.nvidia.com/v1');
+  assert.equal(modelInBaseUrl.nvidiaModel, 'nvidia/nemotron-3-ultra-550b-a55b');
+
+  const swapped = readServerAiConfig({
+    NVIDIA_API_KEY: 'nv-key',
+    NVIDIA_BASE_URL: 'nvidia/nemotron-3-ultra-550b-a55b',
+    NVIDIA_MODEL: 'https://integrate.api.nvidia.com/v1/chat/completions',
+  });
+  assert.equal(swapped.nvidiaBaseUrl, 'https://integrate.api.nvidia.com/v1');
+  assert.equal(swapped.nvidiaModel, 'nvidia/nemotron-3-ultra-550b-a55b');
+
+  const bareHost = readServerAiConfig({
+    NVIDIA_API_KEY: 'nv-key',
+    NVIDIA_BASE_URL: 'integrate.api.nvidia.com',
+  });
+  assert.equal(bareHost.nvidiaBaseUrl, 'https://integrate.api.nvidia.com/v1');
+
+  const unsafeScheme = readServerAiConfig({
+    NVIDIA_API_KEY: 'nv-key',
+    NVIDIA_BASE_URL: 'javascript:alert(1)',
+    NVIDIA_MODEL: 'https://integrate.api.nvidia.com/v1',
+  });
+  assert.equal(unsafeScheme.nvidiaBaseUrl, 'https://integrate.api.nvidia.com/v1');
+  assert.equal(unsafeScheme.nvidiaModel, DEFAULT_NVIDIA_MODEL);
+
+  const requested: Array<{ url: string; model: string }> = [];
+  const caller = createNvidiaCaller(async (input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+    requested.push({ url: String(input), model: body.model });
+    if (body.model !== DEFAULT_NVIDIA_MODEL) {
+      return new Response('{"error":"Unknown model specified"}', { status: 400 });
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: '{"overview":"ok"}' } }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  });
+
+  const text = await caller(
+    { systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }], jsonMode: true },
+    {
+      geminiApiKey: '',
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      nvidiaApiKey: 'nv-key',
+      nvidiaBaseUrl: 'nvidia/nemotron-3-ultra-550b-a55b',
+      nvidiaModel: 'nvidia/nemotron-3-ultra-550b-a55b',
+    },
+  );
+  assert.equal(text, '{"overview":"ok"}');
+  assert.deepEqual(requested, [
+    {
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      model: 'nvidia/nemotron-3-ultra-550b-a55b',
+    },
+    {
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      model: DEFAULT_NVIDIA_MODEL,
+    },
+  ]);
+});
+
+test('createNvidiaCaller retries DEFAULT_NVIDIA_MODEL on timeout and strips <think> blocks', async () => {
+  const seenModels: string[] = [];
+  const caller = createNvidiaCaller(async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+    seenModels.push(body.model);
+    if (body.model !== DEFAULT_NVIDIA_MODEL) {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: '<think>long reasoning chain</think>\n{"title":"Recovered"}',
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  });
+
+  const text = await caller(
+    { systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }], jsonMode: true },
+    {
+      geminiApiKey: '',
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      nvidiaApiKey: 'nv-key',
+      nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+      nvidiaModel: 'nvidia/nemotron-3-ultra-550b-a55b',
+    },
+  );
+  assert.equal(text, '{"title":"Recovered"}');
+  assert.deepEqual(seenModels, ['nvidia/nemotron-3-ultra-550b-a55b', DEFAULT_NVIDIA_MODEL]);
+});
+
+test('webSearchServer falls back to verified public web index results when AI providers time out', async () => {
+  const cfg: ServerAiConfig = {
+    geminiApiKey: '',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    nvidiaApiKey: 'nv-key',
+    nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    nvidiaModel: DEFAULT_NVIDIA_MODEL,
+  };
+
+  const mockPublicFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.startsWith('https://en.wikipedia.org/')) {
+      return new Response(
+        JSON.stringify({
+          query: {
+            search: [
+              {
+                title: 'Ergonomic chair',
+                snippet: '<span class="searchmatch">Ergonomic</span> chairs support posture.',
+                timestamp: '2026-05-01T00:00:00Z',
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.startsWith('https://hn.algolia.com/')) {
+      return new Response(
+        JSON.stringify({
+          hits: [
+            {
+              objectID: '12345',
+              title: 'Ask HN: Best office chair?',
+              url: null,
+              points: 210,
+              num_comments: 95,
+              created_at: '2026-06-10T12:00:00Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response('Forbidden', { status: 403 });
+  };
+
+  const res = await webSearchServer({
+    query: 'ergonomic chair',
+    scope: 'discussions',
+    config: cfg,
+    nvidiaCaller: async () => {
+      throw new AiServiceError('timeout', { statusCode: 503 });
+    },
+    publicFetchFn: mockPublicFetch,
+  });
+
+  assert.equal(res.provider, 'Web Index');
+  assert.equal(res.grounded, true);
+  assert.equal(res.results.length, 2);
+  assert.equal(res.results[0].url, 'https://news.ycombinator.com/item?id=12345');
+  assert.equal(res.results[0].isDirect, true);
+  assert.equal(res.results[0].isDiscussion, true);
+  assert.equal(res.results[1].url, 'https://en.wikipedia.org/wiki/Ergonomic_chair');
+  assert.equal(res.results[1].snippet.includes('<span'), false);
+});
+
+test('readServerAiConfig reads TAVILY_API_KEY, normalizes OpenRouter base URL, and fixes swapped model/url', () => {
+  const cfg = readServerAiConfig({
+    TAVILY_API_KEY: 'tvly-test-key',
+    OPENROUTER_API_KEY: 'or-key',
+    OPENROUTER_BASE_URL: 'https://openrouter.ai',
+  });
+  assert.equal(cfg.tavilyApiKey, 'tvly-test-key');
+  assert.equal(cfg.openrouterApiKey, 'or-key');
+  assert.equal(cfg.openrouterBaseUrl, DEFAULT_OPENROUTER_BASE_URL);
+  assert.equal(cfg.openrouterModel, DEFAULT_OPENROUTER_MODEL);
+  assert.equal(hasAnySearchProvider(cfg), true);
+
+  const swappedCfg = readServerAiConfig({
+    OPENROUTER_API_KEY: 'or-key',
+    OPENROUTER_BASE_URL: 'anthropic/claude-3.5-sonnet',
+    OPENROUTER_MODEL: 'https://openrouter.ai/api',
+  });
+  assert.equal(swappedCfg.openrouterBaseUrl, 'https://openrouter.ai/api/v1');
+  assert.equal(swappedCfg.openrouterModel, 'anthropic/claude-3.5-sonnet');
+
+  const tavilyOnlyCfg = readServerAiConfig({
+    TAVILY_API_KEY: 'tvly-only-key',
+  });
+  assert.equal(hasAnySearchProvider(tavilyOnlyCfg), true);
+
+  const emptyCfg = readServerAiConfig({});
+  assert.equal(hasAnySearchProvider(emptyCfg), false);
+});
+
+test('fetchTavilySearch calls Tavily with Bearer auth, max 5 results, Reddit domain filter for discussions, and monthly limit detection', async () => {
+  const calls: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+  const mockFetch: typeof fetch = async (input, init) => {
+    const headers = new Headers(init?.headers);
+    calls.push({
+      url: String(input),
+      auth: headers.get('authorization'),
+      body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+    });
+    return new Response(
+      JSON.stringify({
+        results: [
+          {
+            title: 'Best refurbished ThinkPad T14 guide',
+            url: 'https://www.reddit.com/r/thinkpad/comments/abc123/best_t14/',
+            content: 'Community recommends the Ryzen T14 Gen 2 around 26000 with 16 GB RAM and matte IPS display.',
+            published_date: '2026-06-15T09:30:00Z',
+          },
+          {
+            title: 'Unsafe script result',
+            url: 'javascript:alert(1)',
+            content: 'Should be ignored',
+          },
+          { title: 'Result 2', url: 'https://www.reddit.com/r/laptops/comments/2/', content: 'Body 2' },
+          { title: 'Result 3', url: 'https://www.reddit.com/r/laptops/comments/3/', content: 'Body 3' },
+          { title: 'Result 4', url: 'https://www.reddit.com/r/laptops/comments/4/', content: 'Body 4' },
+          { title: 'Result 5', url: 'https://www.reddit.com/r/laptops/comments/5/', content: 'Body 5' },
+          { title: 'Result 6 (capped)', url: 'https://www.reddit.com/r/laptops/comments/6/', content: 'Body 6' },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  const baseConfig: ServerAiConfig = {
+    geminiApiKey: '',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    nvidiaApiKey: '',
+    nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    nvidiaModel: DEFAULT_NVIDIA_MODEL,
+    tavilyApiKey: 'tvly-secret-123',
+  };
+
+  const out = await fetchTavilySearch(
+    {
+      query: 'refurbished thinkpad t14',
+      scope: 'discussions',
+      timeRange: 'week',
+      config: baseConfig,
+    },
+    mockFetch,
+  );
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, TAVILY_SEARCH_ENDPOINT);
+  assert.equal(calls[0].auth, 'Bearer tvly-secret-123');
+  assert.equal(calls[0].body.max_results, 5);
+  assert.equal(calls[0].body.time_range, 'week');
+  assert.deepEqual(calls[0].body.include_domains, ['reddit.com']);
+
+  assert.equal(out.items.length, 5);
+  assert.equal(out.items[0].url, 'https://www.reddit.com/r/thinkpad/comments/abc123/best_t14/');
+  assert.equal(out.items[0].isDiscussion, true);
+  assert.equal(out.items[0].publishedHint, '2026-06-15');
+  assert.ok(out.items[0].snippet.includes('Ryzen T14 Gen 2'));
+  assert.ok(out.items[0].content.includes('matte IPS display'));
+
+  // General web search omits Reddit domain filter
+  await fetchTavilySearch(
+    {
+      query: 'best budget laptop',
+      scope: 'all',
+      timeRange: 'any',
+      config: baseConfig,
+    },
+    mockFetch,
+  );
+  assert.equal(calls[1].body.include_domains, undefined);
+
+  // HTTP 432 maps to exact monthly limit message
+  await assert.rejects(
+    () =>
+      fetchTavilySearch(
+        { query: 'laptop', scope: 'all', timeRange: 'any', config: baseConfig },
+        async () =>
+          new Response(
+            JSON.stringify({ detail: { error: "This request exceeds your plan's set usage limit." } }),
+            { status: 432, headers: { 'content-type': 'application/json' } },
+          ),
+      ),
+    (err: unknown) =>
+      err instanceof AiServiceError &&
+      err.isMonthlyLimit === true &&
+      err.code === 'SEARCH_MONTHLY_LIMIT' &&
+      err.message === SEARCH_MONTHLY_LIMIT_MESSAGE,
+  );
+});
+
+test('webSearchServer uses Tavily first, returns empty results cleanly, surfaces monthly limits, and falls back to OpenRouter on transient failure', async () => {
+  const tavilyCfg: ServerAiConfig = {
+    geminiApiKey: '',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    nvidiaApiKey: '',
+    nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    nvidiaModel: DEFAULT_NVIDIA_MODEL,
+    tavilyApiKey: 'tvly-key',
+    openrouterApiKey: 'or-key',
+    openrouterModel: DEFAULT_OPENROUTER_MODEL,
+    openrouterBaseUrl: DEFAULT_OPENROUTER_BASE_URL,
+  };
+
+  let openrouterCalled = false;
+  const tavilyRes = await webSearchServer({
+    query: 'best budget laptop',
+    scope: 'discussions',
+    config: { ...tavilyCfg, openrouterApiKey: '' },
+    tavilySearchFn: async () => ({
+      searchQueryUsed: 'best budget laptop',
+      items: [
+        {
+          title: 'Budget Laptop Picks 2026',
+          url: 'https://www.reddit.com/r/SuggestALaptop/comments/xyz/budget/',
+          snippet: 'Top refurbished ThinkPad T14 under ₹35k.',
+          content: 'Full extracted thread content comparing ThinkPad T14 and Latitude 5420.',
+          domain: 'reddit.com',
+          displayPath: 'reddit.com › r › SuggestALaptop',
+          publishedHint: '2026-06-15',
+          isDiscussion: true,
+        },
+      ],
+    }),
+    openrouterSearchFn: async () => {
+      openrouterCalled = true;
+      throw new Error('should not be called');
+    },
+  });
+
+  assert.equal(tavilyRes.provider, 'Tavily');
+  assert.equal(tavilyRes.grounded, true);
+  assert.equal(tavilyRes.results.length, 1);
+  assert.equal(tavilyRes.results[0].url, 'https://www.reddit.com/r/SuggestALaptop/comments/xyz/budget/');
+  assert.equal(tavilyRes.results[0].content, 'Full extracted thread content comparing ThinkPad T14 and Latitude 5420.');
+  assert.equal(tavilyRes.results[0].isDirect, true);
+  assert.equal(openrouterCalled, false);
+
+  // Empty Tavily result returns 0 results cleanly
+  const emptyRes = await webSearchServer({
+    query: 'zzzz-unmatched-query',
+    scope: 'all',
+    config: { ...tavilyCfg, openrouterApiKey: '' },
+    tavilySearchFn: async () => ({ searchQueryUsed: 'zzzz-unmatched-query', items: [] }),
+  });
+  assert.equal(emptyRes.provider, 'Tavily');
+  assert.equal(emptyRes.results.length, 0);
+
+  // Monthly limit error is surfaced directly (never hidden behind fallback)
+  await assert.rejects(
+    () =>
+      webSearchServer({
+        query: 'best budget laptop',
+        scope: 'all',
+        config: tavilyCfg,
+        tavilySearchFn: async () => {
+          throw new AiServiceError(SEARCH_MONTHLY_LIMIT_MESSAGE, {
+            statusCode: 429,
+            isFallbackEligible: false,
+            isRateLimit: true,
+            isMonthlyLimit: true,
+            code: 'SEARCH_MONTHLY_LIMIT',
+          });
+        },
+      }),
+    (err: unknown) => err instanceof AiServiceError && err.message === SEARCH_MONTHLY_LIMIT_MESSAGE,
+  );
+
+  // Transient Tavily error with no fallback returns friendly no-results message
+  await assert.rejects(
+    () =>
+      webSearchServer({
+        query: 'best budget laptop',
+        scope: 'all',
+        config: { ...tavilyCfg, openrouterApiKey: '' },
+        tavilySearchFn: async () => {
+          throw new AiServiceError('Tavily HTTP 503', { statusCode: 503, isFallbackEligible: true });
+        },
+      }),
+    (err: unknown) => err instanceof AiServiceError && err.message === SEARCH_NO_RESULTS_MESSAGE,
+  );
+
+  // Transient Tavily + Gemini failures fall back to OpenRouter web citations
+  const fallbackRes = await webSearchServer({
+    query: 'best budget laptop',
+    scope: 'all',
+    config: { ...tavilyCfg, geminiApiKey: 'gem-key' },
+    tavilySearchFn: async () => {
+      throw new AiServiceError('transient failure', {
+        statusCode: 503,
+        isFallbackEligible: true,
+      });
+    },
+    groundedSearchFn: async () => {
+      throw new AiServiceError('gemini down', {
+        statusCode: 503,
+        isFallbackEligible: true,
+      });
+    },
+    openrouterSearchFn: async () => ({
+      text: JSON.stringify({
+        overview: 'Refurbished ThinkPad T14 is the consensus value pick.',
+        keyFacts: ['Strong Linux support'],
+        results: [
+          {
+            title: 'ThinkPad T14 Review',
+            url: 'https://www.notebookcheck.net/t14-review',
+            snippet: 'Solid keyboard and battery life.',
+            sourceIndex: 0,
+          },
+        ],
+        relatedQueries: ['thinkpad t14 vs l14'],
+      }),
+      chunks: [
+        {
+          web: {
+            uri: 'https://www.notebookcheck.net/t14-review',
+            title: 'ThinkPad T14 Review',
+          },
+        },
+      ],
+      supports: [],
+      webSearchQueries: [],
+    }),
+  });
+
+  assert.equal(fallbackRes.provider, 'OpenRouter');
+  assert.equal(fallbackRes.grounded, true);
+  assert.equal(fallbackRes.results[0].url, 'https://www.notebookcheck.net/t14-review');
+  assert.equal(fallbackRes.results[0].isDirect, true);
+});
+
+test('createOpenRouterSearchCaller sends web plugin, retries without it on HTTP 402, extracts citations, and strips think tags', async () => {
+  const seenBodies: Array<Record<string, unknown>> = [];
+  const mockFetch: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    seenBodies.push(body);
+    if (seenBodies.length === 1) {
+      return new Response('Insufficient credits for web plugin', { status: 402 });
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: '<think>internal reasoning</think>{"overview":"Ready"}',
+              annotations: [
+                {
+                  type: 'url_citation',
+                  url_citation: {
+                    url: 'https://docs.example.org/guide',
+                    title: 'Example Guide',
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  const caller = createOpenRouterSearchCaller(mockFetch, { timeoutMs: 5000 });
+  const res = await caller('sys', 'user', {
+    geminiApiKey: '',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    nvidiaApiKey: '',
+    nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    nvidiaModel: DEFAULT_NVIDIA_MODEL,
+    openrouterApiKey: 'or-secret',
+    openrouterBaseUrl: DEFAULT_OPENROUTER_BASE_URL,
+    openrouterModel: DEFAULT_OPENROUTER_MODEL,
+  });
+
+  assert.equal(seenBodies.length, 2);
+  assert.ok(Array.isArray(seenBodies[0].plugins));
+  assert.equal(seenBodies[1].plugins, undefined);
+  assert.equal(res.text, '{"overview":"Ready"}');
+  assert.equal(res.chunks.length, 1);
+  assert.equal(res.chunks[0].web?.uri, 'https://docs.example.org/guide');
+});
+
+test('createServerModelCaller chains Gemini -> OpenRouter -> NVIDIA on fallback-eligible errors', async () => {
+  const cfg: ServerAiConfig = {
+    geminiApiKey: 'gem-key',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    openrouterApiKey: 'or-key',
+    openrouterModel: DEFAULT_OPENROUTER_MODEL,
+    openrouterBaseUrl: DEFAULT_OPENROUTER_BASE_URL,
+    nvidiaApiKey: 'nv-key',
+    nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    nvidiaModel: DEFAULT_NVIDIA_MODEL,
+  };
+
+  const order: string[] = [];
+  const callToOpenRouter = createServerModelCaller({
+    config: cfg,
+    geminiCaller: async () => {
+      order.push('Gemini');
+      throw new AiServiceError('rate limited', { statusCode: 429, isFallbackEligible: true, isRateLimit: true });
+    },
+    openrouterCaller: async () => {
+      order.push('OpenRouter');
+      return '{"ok":true}';
+    },
+    nvidiaCaller: async () => {
+      order.push('NVIDIA');
+      return '{"ok":"nv"}';
+    },
+  });
+
+  const first = await callToOpenRouter({
+    systemPrompt: 'sys',
+    messages: [{ role: 'user', content: 'hi' }],
+    jsonMode: true,
+  });
+  assert.equal(first.provider, 'OpenRouter');
+  assert.deepEqual(order, ['Gemini', 'OpenRouter']);
+
+  const order2: string[] = [];
+  const callToNvidia = createServerModelCaller({
+    config: cfg,
+    geminiCaller: async () => {
+      order2.push('Gemini');
+      throw new AiServiceError('down', { statusCode: 503, isFallbackEligible: true });
+    },
+    openrouterCaller: createOpenRouterCaller(async () => {
+      order2.push('OpenRouter');
+      return new Response('Upstream error', { status: 503 });
+    }),
+    nvidiaCaller: async () => {
+      order2.push('NVIDIA');
+      return '{"ok":"nv"}';
+    },
+  });
+
+  const second = await callToNvidia({
+    systemPrompt: 'sys',
+    messages: [{ role: 'user', content: 'hi' }],
+    jsonMode: true,
+  });
+  assert.equal(second.provider, 'NVIDIA');
+  assert.deepEqual(order2, ['Gemini', 'OpenRouter', 'NVIDIA']);
+});
+
+test('createNvidiaCaller disables thinking on Nemotron, parses SSE streams, and falls back to fast non-reasoning backup model on timeouts', async () => {
+  const seenBodies: Array<Record<string, unknown>> = [];
+  const sseStream = [
+    'data: {"choices":[{"delta":{"reasoning_content":"hidden thought"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"{\\"title\\":"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"\\"Fast OK\\"}"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ].join('');
+
+  const caller = createNvidiaCaller(async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    seenBodies.push(body);
+    if (body.model === 'nvidia/nemotron-3-ultra-550b-a55b') {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    }
+    if (body.model === DEFAULT_NVIDIA_MODEL) {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    }
+    return new Response(sseStream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+    });
+  });
+
+  const result = await caller(
+    { systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }], jsonMode: true },
+    {
+      geminiApiKey: '',
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      nvidiaApiKey: 'nv-key',
+      nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+      nvidiaModel: 'nvidia/nemotron-3-ultra-550b-a55b',
+    },
+  );
+
+  assert.equal(result, '{"title":"Fast OK"}');
+  assert.equal(seenBodies.length, 3);
+  assert.equal(seenBodies[0].model, 'nvidia/nemotron-3-ultra-550b-a55b');
+  assert.deepEqual(seenBodies[0].chat_template_kwargs, { enable_thinking: false });
+  assert.equal(seenBodies[0].stream, true);
+  assert.equal(seenBodies[1].model, DEFAULT_NVIDIA_MODEL);
+  assert.deepEqual(seenBodies[1].chat_template_kwargs, { enable_thinking: false });
+  assert.equal(seenBodies[2].model, FAST_BACKUP_NVIDIA_MODEL);
+  assert.equal(seenBodies[2].chat_template_kwargs, undefined);
+
+  // Retries same model without chat_template_kwargs if rejected with HTTP 400
+  const retryBodies: Array<Record<string, unknown>> = [];
+  const retryCaller = createNvidiaCaller(async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    retryBodies.push(body);
+    if (body.chat_template_kwargs) {
+      return new Response('{"error":"Unrecognized field: chat_template_kwargs"}', { status: 400 });
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  });
+
+  const retryText = await retryCaller(
+    { systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }], jsonMode: true },
+    {
+      geminiApiKey: '',
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      nvidiaApiKey: 'nv-key',
+      nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+      nvidiaModel: DEFAULT_NVIDIA_MODEL,
+    },
+  );
+  assert.equal(retryText, '{"ok":true}');
+  assert.equal(retryBodies.length, 2);
+  assert.equal(retryBodies[0].model, DEFAULT_NVIDIA_MODEL);
+  assert.deepEqual(retryBodies[0].chat_template_kwargs, { enable_thinking: false });
+  assert.equal(retryBodies[1].model, DEFAULT_NVIDIA_MODEL);
+  assert.equal(retryBodies[1].chat_template_kwargs, undefined);
+});
+
+test('createGeminiCaller falls back to FALLBACK_GEMINI_MODEL on 429/503', async () => {
+  const seen: string[] = [];
+  const caller = createGeminiCaller(async (model) => {
+    seen.push(model);
+    if (model === DEFAULT_GEMINI_MODEL) {
+      const err = new Error('RESOURCE_EXHAUSTED 429') as Error & { status?: number };
+      err.status = 429;
+      throw err;
+    }
+    return '{"recovered":"lite"}';
+  });
+
+  const out = await caller(
+    { systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }] },
+    {
+      geminiApiKey: 'gem-key',
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      nvidiaApiKey: '',
+      nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+      nvidiaModel: DEFAULT_NVIDIA_MODEL,
+    },
+  );
+  assert.equal(out, '{"recovered":"lite"}');
+  assert.deepEqual(seen, [DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL]);
+});
+
+test('createGroqCaller and readServerAiConfig handle Groq normalization, JSON mode, fallback, and priority ahead of OpenRouter/NVIDIA', async () => {
+  const cfg = readServerAiConfig({
+    GROQ_API_KEY: 'gsk-test',
+    GROQ_BASE_URL: 'https://api.groq.com',
+    GROQ_MODEL: 'llama-3.3-70b-versatile',
+  });
+  assert.equal(cfg.groqApiKey, 'gsk-test');
+  assert.equal(cfg.groqBaseUrl, DEFAULT_GROQ_BASE_URL);
+  assert.equal(cfg.groqModel, DEFAULT_GROQ_MODEL);
+
+  const seen: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+  const caller = createGroqCaller(async (input, init) => {
+    const headers = new Headers(init?.headers);
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    seen.push({ url: String(input), auth: headers.get('authorization'), body });
+    if (body.model === DEFAULT_GROQ_MODEL) {
+      return new Response('rate limit', { status: 429 });
+    }
+    return new Response(
+      'data: {"choices":[{"delta":{"content":"{\\"ok\\":\\"groq\\"}"}}]}\n\ndata: [DONE]\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    );
+  });
+
+  const text = await caller(
+    { systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }], jsonMode: true },
+    cfg,
+  );
+  assert.equal(text, '{"ok":"groq"}');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].url, 'https://api.groq.com/openai/v1/chat/completions');
+  assert.equal(seen[0].auth, 'Bearer gsk-test');
+  assert.equal(seen[0].body.model, DEFAULT_GROQ_MODEL);
+  assert.equal(seen[0].body.reasoning_effort, 'low');
+  assert.deepEqual(seen[0].body.response_format, { type: 'json_object' });
+  assert.equal(seen[1].body.model, BACKUP_GROQ_MODEL);
+
+  // Server model chain prefers Groq before OpenRouter/NVIDIA
+  const order: string[] = [];
+  const chained = createServerModelCaller({
+    config: {
+      ...cfg,
+      geminiApiKey: 'gem',
+      openrouterApiKey: 'or',
+      nvidiaApiKey: 'nv',
+    },
+    geminiCaller: async () => {
+      order.push('Gemini');
+      throw new AiServiceError('429', { statusCode: 429, isFallbackEligible: true, isRateLimit: true });
+    },
+    groqCaller: async () => {
+      order.push('Groq');
+      return '{"fast":true}';
+    },
+    openrouterCaller: async () => {
+      order.push('OpenRouter');
+      return '{}';
+    },
+    nvidiaCaller: async () => {
+      order.push('NVIDIA');
+      return '{}';
+    },
+  });
+  const res = await chained({
+    systemPrompt: 'sys',
+    messages: [{ role: 'user', content: 'hi' }],
+    jsonMode: true,
+  });
+  assert.equal(res.provider, 'Groq');
+  assert.deepEqual(order, ['Gemini', 'Groq']);
+});
+
+test('createNvidiaCaller caches timed-out slow models in cooldown so follow-up summaries skip them immediately', async () => {
+  clearNvidiaModelCooldowns();
+  const seenModels: string[] = [];
+  const caller = createNvidiaCaller(
+    async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+      seenModels.push(body.model);
+      if (body.model === 'nvidia/nemotron-3-ultra-550b-a55b') {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '{"fast":true}' } }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+    { enableCooldown: true },
+  );
+
+  const cfg: ServerAiConfig = {
+    geminiApiKey: '',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    nvidiaApiKey: 'nv-key',
+    nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    nvidiaModel: 'nvidia/nemotron-3-ultra-550b-a55b',
+  };
+
+  await caller({ systemPrompt: 's', messages: [{ role: 'user', content: '1' }] }, cfg);
+  await caller({ systemPrompt: 's', messages: [{ role: 'user', content: '2' }] }, cfg);
+
+  // First call tries ultra -> lightning; second call skips ultra straight to lightning
+  assert.deepEqual(seenModels, [
+    'nvidia/nemotron-3-ultra-550b-a55b',
+    DEFAULT_NVIDIA_MODEL,
+    DEFAULT_NVIDIA_MODEL,
+  ]);
+  clearNvidiaModelCooldowns();
+});
+
+
 

@@ -26,11 +26,25 @@ import {
 } from './threadParser';
 import {
   addHistoryEntry,
+  addSearchHistoryItem,
+  clearBookmarks,
   clearHistory,
+  clearSearchHistory,
   deleteHistoryEntry,
+  loadBookmarks,
   loadHistory,
+  loadSearchHistory,
+  removeSearchHistoryItem,
+  toggleBookmarkItem,
   type StorageLike,
 } from './storage';
+import {
+  buildGoogleSearchUrl,
+  extractHttpUrlsFromText,
+  resolveClickableUrl,
+  safeHttpUrl,
+  splitTextWithUrls,
+} from './links';
 import { SAMPLE_THREAD_TEXT } from './sampleThread';
 import type { HistoryEntry } from '../types/thread';
 
@@ -397,4 +411,83 @@ test('parseThreadComments and sortCommentsByTopScore parse scores, authors, and 
     [125, 87, 14],
   );
 });
+
+test('safeHttpUrl, resolveClickableUrl, and buildGoogleSearchUrl block unsafe schemes', () => {
+  assert.equal(safeHttpUrl('https://example.com/path?a=1'), 'https://example.com/path?a=1');
+  assert.equal(safeHttpUrl('http://reddit.com/r/webdev'), 'http://reddit.com/r/webdev');
+  assert.equal(safeHttpUrl('javascript:alert(1)'), null);
+  assert.equal(safeHttpUrl('data:text/html,<script>alert(1)</script>'), null);
+  assert.equal(safeHttpUrl('vbscript:msgbox(1)'), null);
+  assert.equal(safeHttpUrl('not a url'), null);
+
+  const fallback = resolveClickableUrl('javascript:void(0)', 'best office chair');
+  assert.equal(fallback.isDirect, false);
+  assert.equal(fallback.href, buildGoogleSearchUrl('best office chair'));
+
+  const direct = resolveClickableUrl('https://news.ycombinator.com/item?id=1', 'hn');
+  assert.equal(direct.isDirect, true);
+  assert.equal(direct.href, 'https://news.ycombinator.com/item?id=1');
+});
+
+test('extractHttpUrlsFromText and splitTextWithUrls handle punctuation, deduplication, and skip static images', () => {
+  const sample =
+    'Compare https://news.ycombinator.com/item?id=42, https://i.redd.it/photo.jpg, and https://news.ycombinator.com/item?id=42! Also see https://docs.example.org/guide.';
+  const links = extractHttpUrlsFromText(sample, 10, 'https://docs.example.org/guide');
+  assert.equal(links.length, 1);
+  assert.equal(links[0].url, 'https://news.ycombinator.com/item?id=42');
+  assert.equal(links[0].isDiscussion, true);
+
+  const segments = splitTextWithUrls('Visit https://example.com/docs.');
+  assert.equal(segments.length, 3);
+  assert.equal(segments[1].type, 'url');
+  assert.equal(segments[1].href, 'https://example.com/docs');
+  assert.equal(segments[2].value, '.');
+});
+
+test('bookmarks and search history storage helpers toggle, dedupe, remove, and clear', () => {
+  const mem = createMemoryStorage();
+  let bookmarks = loadBookmarks(mem);
+  assert.equal(bookmarks.length, 0);
+
+  bookmarks = toggleBookmarkItem(
+    bookmarks,
+    {
+      title: 'Ergonomics Guide',
+      url: 'https://example.org/ergo',
+      domain: 'example.org',
+      sourceKind: 'search',
+      isDirect: true,
+    },
+    mem,
+  );
+  assert.equal(bookmarks.length, 1);
+  assert.equal(loadBookmarks(mem).length, 1);
+
+  // Toggling same URL removes it
+  bookmarks = toggleBookmarkItem(
+    bookmarks,
+    {
+      title: 'Ergonomics Guide',
+      url: 'https://example.org/ergo',
+      domain: 'example.org',
+      sourceKind: 'search',
+      isDirect: true,
+    },
+    mem,
+  );
+  assert.equal(bookmarks.length, 0);
+  clearBookmarks(mem);
+
+  let searches = loadSearchHistory(mem);
+  searches = addSearchHistoryItem(searches, 'best mesh chair', 'discussions', mem);
+  searches = addSearchHistoryItem(searches, 'BEST MESH CHAIR', 'all', mem);
+  assert.equal(searches.length, 1);
+  assert.equal(searches[0].scope, 'all');
+
+  searches = removeSearchHistoryItem(searches, 'best mesh chair', mem);
+  assert.equal(searches.length, 0);
+  searches = addSearchHistoryItem(searches, 'react 19', 'tech', mem);
+  assert.equal(clearSearchHistory(mem).length, 0);
+});
+
 

@@ -2,6 +2,7 @@ const ONE_HOUR_MS = 60 * 60 * 1000;
 
 export const SUMMARIES_PER_HOUR = 8;
 export const ASKS_PER_HOUR = 30;
+export const SEARCHES_PER_HOUR = 10;
 export const DEFAULT_DAILY_LIMIT = 300;
 
 export interface RateLimitDecision {
@@ -14,6 +15,7 @@ export class RateLimiter {
   private readonly dailyLimit: number;
   private readonly summaryHits = new Map<string, number[]>();
   private readonly askHits = new Map<string, number[]>();
+  private readonly searchHits = new Map<string, number[]>();
   private currentDayKey = '';
   private dailyCount = 0;
 
@@ -80,5 +82,9 @@ export class RateLimiter {
 
   checkAsk(ip: string, nowMs: number = Date.now()): RateLimitDecision {
     return this.checkAndRecord(this.askHits, ASKS_PER_HOUR, ip, nowMs);
+  }
+
+  checkSearch(ip: string, nowMs: number = Date.now()): RateLimitDecision {
+    return this.checkAndRecord(this.searchHits, SEARCHES_PER_HOUR, ip, nowMs);
   }
 }
