@@ -26,6 +26,7 @@ import {
   FileJson,
   FileSearch,
   FileText,
+  Film,
   Globe,
   Highlighter,
   Image as ImageIcon,
@@ -53,6 +54,7 @@ import type {
   SummaryLanguage,
   ThreadImage,
   ThreadSummary,
+  ThreadVideo,
 } from '../types/thread';
 import type { PrefetchResponse, SummarizeStage } from '../utils/apiClient';
 import {
@@ -81,6 +83,7 @@ import {
   sortCommentsByTopScore,
 } from '../utils/threadParser';
 import { LinkifiedText } from './LinkifiedText';
+import { ThreadVideoPlayer } from './ThreadVideoPlayer';
 import {
   AgreementMeterTile,
   BestAnswerGradientCard,
@@ -100,6 +103,7 @@ interface SummaryFeedProps {
   sourceLabel?: string | null;
   sourceChars?: number | null;
   images?: ThreadImage[];
+  videos?: ThreadVideo[];
   checkedActions?: number[];
   notes?: string;
   onChangeNotes?: (value: string) => void;
@@ -259,6 +263,7 @@ export function SummaryFeed({
   sourceUrl,
   sourceLabel,
   images = [],
+  videos = [],
   checkedActions = [],
   notes = '',
   onChangeNotes,
@@ -378,6 +383,7 @@ export function SummaryFeed({
   }, [expandedTile]);
 
   const visibleImages = images.filter((img) => !failedImageUrls.includes(img.url));
+  const visibleVideos = videos.filter((vid) => Boolean(safeHttpUrl(vid.url)));
   const safeOriginalUrl = safeHttpUrl(sourceUrl);
   const extractedLinks = useMemo(
     () => extractHttpUrlsFromText(sourceText, 12, safeOriginalUrl),
@@ -499,7 +505,7 @@ export function SummaryFeed({
   const handleDownloadJson = () => {
     if (!summary || !provider) return;
     const trimmedNotes = notes.trim();
-    const rawJson = formatSummaryJson(summary, provider, visibleImages);
+    const rawJson = formatSummaryJson(summary, provider, visibleImages, visibleVideos);
     if (!trimmedNotes && !safeOriginalUrl) {
       triggerDownload(rawJson, `${getSlug()}.json`, 'application/json;charset=utf-8');
       return;
@@ -543,6 +549,7 @@ export function SummaryFeed({
   // Loading skeleton matching exact 2-column center + 316px right rail, crossfading in 200ms
   if (isLoading) {
     const previewImages = streamedSource?.images ?? [];
+    const previewVideoCount = streamedSource?.videos?.length ?? 0;
     return (
       <AnimatePresence mode="wait">
         <motion.div
@@ -564,6 +571,9 @@ export function SummaryFeed({
               <span className="font-mono tabular-nums text-[13px] text-[#4B5563] dark:text-[#8A8F98]">
                 {streamedSource.source_label} · ~{streamedSource.estimated_comments} comments ·{' '}
                 {streamedSource.char_count.toLocaleString('en-US')} chars
+                {previewVideoCount > 0
+                  ? ` · ${previewVideoCount} ${previewVideoCount === 1 ? 'video' : 'videos'}`
+                  : ''}
               </span>
             )}
           </div>
@@ -1976,6 +1986,25 @@ export function SummaryFeed({
           )}
 
           {/* Highlight controls moved prominently above TL;DR */}
+
+          {visibleVideos.length > 0 && (
+            <section
+              aria-labelledby="bento-videos-heading"
+              className="py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] space-y-3"
+            >
+              <div className="flex items-center gap-2">
+                <Film className="w-4 h-4 text-[#5B5BF0] dark:text-[#9696FF]" aria-hidden="true" />
+                <h2 id="bento-videos-heading" className="font-display text-[17px] font-semibold">
+                  Thread videos ({visibleVideos.length})
+                </h2>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                {visibleVideos.map((vid) => (
+                  <ThreadVideoPlayer key={vid.embedUrl || vid.url} video={vid} />
+                ))}
+              </div>
+            </section>
+          )}
 
           {visibleImages.length > 0 && (
             <section

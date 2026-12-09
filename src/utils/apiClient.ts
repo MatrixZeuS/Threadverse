@@ -8,6 +8,7 @@ import type {
   SummaryOptions,
   ThreadImage,
   ThreadSummary,
+  ThreadVideo,
   WebSearchResponse,
 } from '../types/thread';
 
@@ -28,6 +29,7 @@ export interface SummarizeResponse {
   source_text: string;
   source_label: string;
   images?: ThreadImage[];
+  videos?: ThreadVideo[];
   provider: ActualProvider;
 }
 
@@ -40,6 +42,7 @@ export interface PrefetchResponse {
   source_label: string;
   char_count: number;
   images: ThreadImage[];
+  videos?: ThreadVideo[];
   estimated_comments: number;
 }
 

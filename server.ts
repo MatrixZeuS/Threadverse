@@ -11,10 +11,12 @@ import type {
   SummaryLanguage,
   SummaryLength,
   ThreadImage,
+  ThreadVideo,
 } from './src/types/thread.ts';
 import {
   estimateCommentCount,
   extractImageUrlsFromText,
+  extractVideoUrlsFromText,
   truncateThreadInput,
 } from './src/utils/threadParser.ts';
 import {
@@ -25,6 +27,7 @@ import {
   LinkFetchError,
   LinkValidationError,
   fetchAndExtractThreadFromUrl,
+  resolveRedditVideoAudioUrls,
 } from './server/linkFetcher.ts';
 import {
   AiServiceError,
@@ -291,6 +294,7 @@ export function createApp() {
         source_label: fetched.sourceLabel,
         char_count: fetched.charCount,
         images: fetched.images,
+        videos: fetched.videos,
         estimated_comments: estimateCommentCount(fetched.sourceText),
       });
     } catch (err) {
@@ -384,6 +388,7 @@ export function createApp() {
       let sourceText = '';
       let sourceLabel = 'pasted text';
       let images: ThreadImage[] = [];
+      let videos: ThreadVideo[] = [];
 
       if (mode === 'link') {
         sendSse('stage', { stage: 'fetching' });
@@ -391,19 +396,23 @@ export function createApp() {
         sourceText = fetched.sourceText;
         sourceLabel = fetched.sourceLabel;
         images = fetched.images;
+        videos = fetched.videos;
         sendSse('source', {
           source_label: sourceLabel,
           char_count: fetched.charCount,
           images,
+          videos,
           estimated_comments: estimateCommentCount(sourceText),
         });
       } else {
         sourceText = truncateThreadInput(rawInput).text;
         images = extractImageUrlsFromText(sourceText);
+        videos = await resolveRedditVideoAudioUrls(extractVideoUrlsFromText(sourceText));
         sendSse('source', {
           source_label: 'pasted text',
           char_count: sourceText.length,
           images,
+          videos,
           estimated_comments: estimateCommentCount(sourceText),
         });
       }
@@ -421,6 +430,7 @@ export function createApp() {
         source_text: sourceText,
         source_label: sourceLabel,
         images,
+        videos,
         provider,
       };
 

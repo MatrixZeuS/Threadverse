@@ -251,7 +251,6 @@ html.dark {
 }
 
 .tw-glass-circle-ambient {
-  will-change: transform;
   animation: tw-glass-circle-drift 30s var(--ease-in-out) infinite;
 }
 
@@ -496,6 +495,85 @@ html:not(.dark) .quote-highlight {
   );
 }
 
+/* Landing Scroll Motion Helpers (only hide when JS adds .tw-motion-ready) */
+html.tw-motion-ready:not(.tw-reduced-motion) [data-hero-word="pending"] {
+  opacity: 0;
+  transform: translate3d(0, 24px, 0);
+  filter: blur(5px);
+}
+
+html.tw-motion-ready:not(.tw-reduced-motion) [data-hero-stagger="pending"] {
+  opacity: 0;
+  transform: translate3d(0, 14px, 0);
+}
+
+.tw-mark-clip {
+  display: inline-block;
+  clip-path: inset(0 0% 0 0);
+}
+
+.tw-odometer-window {
+  display: inline-flex;
+  align-items: flex-start;
+  overflow: hidden;
+  height: 1.25em;
+  line-height: 1.25em;
+  vertical-align: middle;
+}
+
+.tw-odometer-strip {
+  display: inline-flex;
+  flex-direction: column;
+  line-height: 1.25em;
+}
+
+.tw-odometer-digit {
+  height: 1.25em;
+  line-height: 1.25em;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tw-lang-morph-wrap {
+  transition: opacity 350ms var(--ease-in-out), transform 350ms var(--ease-out), height 350ms var(--ease-in-out);
+}
+
+.tw-nav-underline {
+  transform-origin: left center;
+  transition:
+    transform 300ms var(--ease-out),
+    opacity 150ms var(--ease-out);
+}
+
+.tw-scroll-progress {
+  transform-origin: left center;
+  transform: scaleX(0);
+}
+
+.tw-tab-underline {
+  transform-origin: left center;
+  transition: transform 280ms var(--ease-out);
+}
+
+.tw-how-step-lit {
+  transform: translate3d(0, -3px, 0);
+}
+
+.tw-hero-btn-lift {
+  transition:
+    transform 150ms var(--ease-out),
+    opacity 150ms var(--ease-out);
+}
+
+.tw-hero-btn-lift:hover {
+  transform: translate3d(0, -2px, 0);
+}
+
+.tw-hero-btn-lift:active {
+  transform: translate3d(0, 0, 0) scale(0.98);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tw-glass-circle-ambient,
   .tw-orbit-slow,
@@ -513,8 +591,14 @@ html:not(.dark) .quote-highlight {
   }
 
   .animate-fade-up,
-  .tw-section-reveal {
+  .tw-section-reveal,
+  .tw-reduced-fade {
     animation: tw-simple-fade 150ms ease-out both !important;
+    transform: none !important;
+  }
+
+  .tw-hero-btn-lift:hover,
+  .tw-hero-btn-lift:active {
     transform: none !important;
   }
 

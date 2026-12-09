@@ -377,6 +377,9 @@ export function ThreadInput({
                 {linkPreview.images.length > 0
                   ? ` · ${linkPreview.images.length} ${linkPreview.images.length === 1 ? 'image' : 'images'}`
                   : ''}
+                {(linkPreview.videos?.length ?? 0) > 0
+                  ? ` · ${linkPreview.videos?.length} ${linkPreview.videos?.length === 1 ? 'video' : 'videos'}`
+                  : ''}
               </span>
             ) : (
               <span className="text-[#4B5563] dark:text-[#9BA6B2]">

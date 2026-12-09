@@ -5,13 +5,16 @@ import {
   buildSuggestedQuestions,
   buildSummarySystemPrompt,
   buildSummaryUserMessage,
+  classifyVideoUrl,
   countAndFilterMentions,
   countItemOccurrences,
+  deriveRedditAudioCandidates,
   estimateCommentCount,
   estimateReadingTimeSaved,
   extractImageUrlsFromText,
   extractJsonObject,
   extractMatchingSnippets,
+  extractVideoUrlsFromText,
   filterVerifiedKeywords,
   filterVerifiedQuotes,
   finalizeSummary,
@@ -388,12 +391,63 @@ test('formatSummaryJson serializes provider, summary fields, and optional images
   );
 
   const parsed = JSON.parse(
-    formatSummaryJson(summary, 'NVIDIA', [{ url: 'https://i.redd.it/a.png', alt: 'Demo' }]),
-  ) as { provider: string; title: string; images: Array<{ url: string; alt: string }> };
+    formatSummaryJson(
+      summary,
+      'NVIDIA',
+      [{ url: 'https://i.redd.it/a.png', alt: 'Demo' }],
+      [{ url: 'https://v.redd.it/clip/DASH_720.mp4', title: 'Clip', kind: 'direct' }],
+    ),
+  ) as {
+    provider: string;
+    title: string;
+    images: Array<{ url: string; alt: string }>;
+    videos: Array<{ url: string; title: string; kind: string }>;
+  };
 
   assert.equal(parsed.provider, 'NVIDIA');
   assert.equal(parsed.title, 'JSON Export Test');
   assert.equal(parsed.images[0].url, 'https://i.redd.it/a.png');
+  assert.equal(parsed.videos[0].url, 'https://v.redd.it/clip/DASH_720.mp4');
+  assert.equal(parsed.videos[0].kind, 'direct');
+});
+
+test('classifyVideoUrl and extractVideoUrlsFromText extract Reddit, MP4, Imgur gifv, YouTube, Vimeo, and Streamable safely', () => {
+  const gifv = classifyVideoUrl('https://i.imgur.com/demo123.gifv', 'Demo GIFV');
+  assert.equal(gifv?.url, 'https://i.imgur.com/demo123.mp4');
+  assert.equal(gifv?.kind, 'direct');
+  assert.equal(gifv?.isGif, true);
+
+  assert.equal(classifyVideoUrl('javascript:alert(1)'), null);
+  assert.equal(classifyVideoUrl('https://example.com/article/laptops'), null);
+
+  const input = [
+    'Review video: https://youtu.be/dQw4w9WgXcQ!',
+    'Same video again: https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    'Direct clip: https://v.redd.it/abc123/DASH_720.mp4?source=fallback.',
+    'Imgur loop: https://i.imgur.com/loop99.gifv',
+    'Streamable: https://streamable.com/xy99ab',
+    'Vimeo: https://vimeo.com/12345678',
+    'Unsafe: javascript:alert(1)',
+  ].join('\n');
+
+  const videos = extractVideoUrlsFromText(input);
+  assert.equal(videos.length, 5);
+  assert.equal(videos[0].kind, 'embed');
+  assert.equal(videos[0].embedUrl, 'https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0');
+  assert.equal(videos[1].kind, 'direct');
+  assert.equal(videos[1].url, 'https://v.redd.it/abc123/DASH_720.mp4?source=fallback');
+  assert.equal(videos[1].hlsUrl, 'https://v.redd.it/abc123/HLSPlaylist.m3u8');
+  assert.equal(videos[1].audioUrl, 'https://v.redd.it/abc123/DASH_AUDIO_128.mp4');
+  assert.deepEqual(deriveRedditAudioCandidates('https://v.redd.it/abc123/DASH_720.mp4'), [
+    'https://v.redd.it/abc123/DASH_AUDIO_128.mp4',
+    'https://v.redd.it/abc123/DASH_AUDIO_64.mp4',
+    'https://v.redd.it/abc123/DASH_audio.mp4',
+    'https://v.redd.it/abc123/audio',
+  ]);
+  assert.equal(videos[2].url, 'https://i.imgur.com/loop99.mp4');
+  assert.equal(videos[2].isGif, true);
+  assert.equal(videos[3].embedUrl, 'https://streamable.com/e/xy99ab');
+  assert.equal(videos[4].embedUrl, 'https://player.vimeo.com/video/12345678');
 });
 
 test('parseThreadComments, sortCommentsByTopScore, and findCommentAttribution parse authors, timestamps, scores, and match quotes', () => {

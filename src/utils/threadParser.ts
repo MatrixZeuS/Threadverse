@@ -12,6 +12,7 @@ import type {
   ThreadImage,
   ThreadSummary,
   ThreadType,
+  ThreadVideo,
 } from '../types/thread.ts';
 import { buildLanguagePromptRule } from './i18n.ts';
 
@@ -816,16 +817,315 @@ export function extractImageUrlsFromText(text: string, maxImages: number = 6): T
   return images;
 }
 
+export interface VideoClassificationMeta {
+  posterUrl?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  isGif?: boolean;
+  mimeType?: string;
+}
+
+function cleanVideoHost(hostname: string): string {
+  return hostname.toLowerCase().replace(/^www\./, '');
+}
+
+/**
+ * Extracts the Reddit video asset ID from a v.redd.it URL when present.
+ */
+export function extractRedditVideoId(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (cleanVideoHost(parsed.hostname) !== 'v.redd.it') return null;
+    const firstSeg = parsed.pathname.split('/').filter(Boolean)[0] ?? '';
+    return /^[A-Za-z0-9]{4,24}$/.test(firstSeg) ? firstSeg : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds ordered candidate audio track URLs for a Reddit v.redd.it video stream.
+ */
+export function deriveRedditAudioCandidates(rawUrl: string): string[] {
+  const id = extractRedditVideoId(rawUrl);
+  if (!id) return [];
+  return [
+    `https://v.redd.it/${id}/DASH_AUDIO_128.mp4`,
+    `https://v.redd.it/${id}/DASH_AUDIO_64.mp4`,
+    `https://v.redd.it/${id}/DASH_audio.mp4`,
+    `https://v.redd.it/${id}/audio`,
+  ];
+}
+
+/**
+ * Classifies a safe http/https URL into a playable direct video, embed, HLS stream, or video link.
+ * Converts Imgur .gifv URLs to direct .mp4 URLs and resolves YouTube/Vimeo/Streamable/Dailymotion/RedGIFs embeds.
+ */
+export function classifyVideoUrl(
+  rawUrl: string,
+  defaultTitle?: string,
+  meta?: VideoClassificationMeta,
+): ThreadVideo | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+
+  const host = cleanVideoHost(parsed.hostname);
+  const pathLower = parsed.pathname.toLowerCase();
+  const title = normalizeWhitespace(defaultTitle || '') || `Video from ${host}`;
+
+  const withOptionalMeta = (base: ThreadVideo): ThreadVideo => {
+    const out: ThreadVideo = { ...base };
+    if (meta?.posterUrl) out.posterUrl = meta.posterUrl;
+    if (typeof meta?.width === 'number' && Number.isFinite(meta.width) && meta.width > 0) {
+      out.width = Math.round(meta.width);
+    }
+    if (typeof meta?.height === 'number' && Number.isFinite(meta.height) && meta.height > 0) {
+      out.height = Math.round(meta.height);
+    }
+    if (typeof meta?.durationSec === 'number' && Number.isFinite(meta.durationSec) && meta.durationSec > 0) {
+      out.durationSec = Math.round(meta.durationSec);
+    }
+    if (meta?.isGif) out.isGif = true;
+    return out;
+  };
+
+  // Imgur .gifv -> direct .mp4 stream
+  if ((host === 'i.imgur.com' || host === 'imgur.com') && /\.gifv$/i.test(pathLower)) {
+    const mp4Url = new URL(parsed.toString());
+    mp4Url.pathname = parsed.pathname.replace(/\.gifv$/i, '.mp4');
+    mp4Url.hostname = 'i.imgur.com';
+    return withOptionalMeta({
+      url: mp4Url.toString(),
+      title,
+      kind: 'direct',
+      sourceHost: 'i.imgur.com',
+      isGif: true,
+    });
+  }
+
+  // Direct video file extensions (including Reddit DASH_*.mp4 streams)
+  if (/\.(?:mp4|webm|mov|m4v|ogv)(?:$|\?)/i.test(pathLower)) {
+    const redditId = !meta?.isGif ? extractRedditVideoId(parsed.toString()) : null;
+    return withOptionalMeta({
+      url: parsed.toString(),
+      title,
+      kind: 'direct',
+      sourceHost: host,
+      ...(redditId
+        ? {
+            hlsUrl: `https://v.redd.it/${redditId}/HLSPlaylist.m3u8`,
+            audioUrl: `https://v.redd.it/${redditId}/DASH_AUDIO_128.mp4`,
+          }
+        : {}),
+    });
+  }
+
+  // HLS playlist
+  if (/\.m3u8(?:$|\?)/i.test(pathLower)) {
+    const redditId = !meta?.isGif ? extractRedditVideoId(parsed.toString()) : null;
+    return withOptionalMeta({
+      url: parsed.toString(),
+      title,
+      kind: 'hls',
+      hlsUrl: parsed.toString(),
+      sourceHost: host,
+      ...(redditId ? { audioUrl: `https://v.redd.it/${redditId}/DASH_AUDIO_128.mp4` } : {}),
+    });
+  }
+
+  // Explicit video mime hint (e.g. og:video:type = video/mp4)
+  if (meta?.mimeType && /^video\/(mp4|webm|ogg|quicktime)/i.test(meta.mimeType)) {
+    return withOptionalMeta({
+      url: parsed.toString(),
+      title,
+      kind: 'direct',
+      sourceHost: host,
+    });
+  }
+
+  // YouTube (watch, shorts, live, embed, youtu.be)
+  let youtubeId: string | null = null;
+  if (host === 'youtu.be') {
+    const candidate = parsed.pathname.split('/').filter(Boolean)[0] ?? '';
+    if (/^[A-Za-z0-9_-]{6,20}$/.test(candidate)) {
+      youtubeId = candidate;
+    }
+  } else if (
+    host === 'youtube.com' ||
+    host === 'm.youtube.com' ||
+    host === 'music.youtube.com' ||
+    host === 'youtube-nocookie.com'
+  ) {
+    if (parsed.pathname === '/watch') {
+      const v = parsed.searchParams.get('v') ?? '';
+      if (/^[A-Za-z0-9_-]{6,20}$/.test(v)) youtubeId = v;
+    } else {
+      const segs = parsed.pathname.split('/').filter(Boolean);
+      if (
+        segs.length >= 2 &&
+        (segs[0] === 'shorts' || segs[0] === 'embed' || segs[0] === 'live' || segs[0] === 'v') &&
+        /^[A-Za-z0-9_-]{6,20}$/.test(segs[1])
+      ) {
+        youtubeId = segs[1];
+      }
+    }
+  }
+  if (youtubeId) {
+    return withOptionalMeta({
+      url: parsed.toString(),
+      title,
+      kind: 'embed',
+      embedUrl: `https://www.youtube-nocookie.com/embed/${youtubeId}?rel=0`,
+      posterUrl: meta?.posterUrl ?? `https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`,
+      sourceHost: 'youtube.com',
+    });
+  }
+
+  // Vimeo
+  if (host === 'vimeo.com' || host === 'player.vimeo.com') {
+    const segs = parsed.pathname.split('/').filter(Boolean);
+    const idCandidate = host === 'player.vimeo.com' && segs[0] === 'video' ? segs[1] : segs[0];
+    if (idCandidate && /^\d{5,15}$/.test(idCandidate)) {
+      return withOptionalMeta({
+        url: parsed.toString(),
+        title,
+        kind: 'embed',
+        embedUrl: `https://player.vimeo.com/video/${idCandidate}`,
+        sourceHost: 'vimeo.com',
+      });
+    }
+  }
+
+  // Streamable
+  if (host === 'streamable.com') {
+    const segs = parsed.pathname.split('/').filter(Boolean);
+    const idCandidate = segs[0] === 'e' || segs[0] === 's' ? segs[1] : segs[0];
+    if (
+      idCandidate &&
+      /^[a-z0-9]{4,16}$/i.test(idCandidate) &&
+      !/^(?:about|login|signup|pricing|privacy|terms|explore)$/i.test(idCandidate)
+    ) {
+      return withOptionalMeta({
+        url: parsed.toString(),
+        title,
+        kind: 'embed',
+        embedUrl: `https://streamable.com/e/${idCandidate}`,
+        sourceHost: 'streamable.com',
+      });
+    }
+  }
+
+  // Dailymotion
+  if (host === 'dailymotion.com' || host === 'dai.ly') {
+    const segs = parsed.pathname.split('/').filter(Boolean);
+    const idCandidate =
+      host === 'dai.ly'
+        ? segs[0]
+        : segs[0] === 'video'
+          ? segs[1]
+          : segs[0] === 'embed' && segs[1] === 'video'
+            ? segs[2]
+            : null;
+    if (idCandidate && /^[a-z0-9]{5,18}$/i.test(idCandidate)) {
+      return withOptionalMeta({
+        url: parsed.toString(),
+        title,
+        kind: 'embed',
+        embedUrl: `https://www.dailymotion.com/embed/video/${idCandidate}`,
+        sourceHost: 'dailymotion.com',
+      });
+    }
+  }
+
+  // RedGIFs
+  if (host === 'redgifs.com' || host === 'v3.redgifs.com') {
+    const segs = parsed.pathname.split('/').filter(Boolean);
+    if (
+      segs.length >= 2 &&
+      (segs[0] === 'watch' || segs[0] === 'ifr') &&
+      /^[a-z0-9_-]{5,60}$/i.test(segs[1])
+    ) {
+      return withOptionalMeta({
+        url: parsed.toString(),
+        title,
+        kind: 'embed',
+        embedUrl: `https://www.redgifs.com/ifr/${segs[1]}`,
+        sourceHost: 'redgifs.com',
+      });
+    }
+  }
+
+  // Bare v.redd.it links (when direct fallback_url wasn't present, e.g. pasted text)
+  if (host === 'v.redd.it' && parsed.pathname.replace(/\//g, '').length >= 4) {
+    return withOptionalMeta({
+      url: parsed.toString(),
+      title: normalizeWhitespace(defaultTitle || '') || 'Reddit video',
+      kind: 'link',
+      sourceHost: 'v.redd.it',
+    });
+  }
+
+  // Twitch clips
+  if (
+    (host === 'clips.twitch.tv' && /^\/[A-Za-z0-9_-]{6,80}/.test(parsed.pathname)) ||
+    (host === 'twitch.tv' && /\/clip\/[A-Za-z0-9_-]{6,80}/.test(parsed.pathname))
+  ) {
+    return withOptionalMeta({
+      url: parsed.toString(),
+      title,
+      kind: 'link',
+      sourceHost: 'twitch.tv',
+    });
+  }
+
+  return null;
+}
+
+/**
+ * Extracts safe http/https video URLs pasted inside discussion text (direct .mp4/.webm/.mov,
+ * .gifv, v.redd.it, YouTube, Vimeo, Streamable, Dailymotion, Twitch clips).
+ */
+export function extractVideoUrlsFromText(text: string, maxVideos: number = 6): ThreadVideo[] {
+  if (!text) return [];
+  const matches = text.match(/https?:\/\/[^\s<>"')]+/gi) ?? [];
+  const seenKeys = new Set<string>();
+  const videos: ThreadVideo[] = [];
+
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, '');
+    const classified = classifyVideoUrl(cleaned);
+    if (!classified) continue;
+
+    // Dedupe on embedUrl when present (e.g. youtu.be/abc vs youtube.com/watch?v=abc), else url
+    const dedupeKey = classified.embedUrl || classified.url;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+    videos.push(classified);
+    if (videos.length >= maxVideos) break;
+  }
+
+  return videos;
+}
+
 export function formatSummaryJson(
   summary: ThreadSummary,
   provider: ActualProvider,
   images: ThreadImage[] = [],
+  videos: ThreadVideo[] = [],
 ): string {
   return JSON.stringify(
     {
       provider,
       ...summary,
       ...(images.length > 0 ? { images } : {}),
+      ...(videos.length > 0 ? { videos } : {}),
     },
     null,
     2,

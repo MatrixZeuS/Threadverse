@@ -1,9 +1,13 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import * as cheerio from 'cheerio';
-import type { ThreadImage } from '../src/types/thread.ts';
+import type { ThreadImage, ThreadVideo } from '../src/types/thread.ts';
 import {
   MAX_THREAD_CHARS,
+  classifyVideoUrl,
+  deriveRedditAudioCandidates,
+  extractRedditVideoId,
+  extractVideoUrlsFromText,
   normalizeWhitespace,
   truncateThreadInput,
 } from '../src/utils/threadParser.ts';
@@ -287,10 +291,42 @@ export function buildRedditJsonUrl(url: URL): string {
 
 interface RedditMediaMetadataItem {
   status?: string;
+  e?: string;
+  hlsUrl?: string;
+  dashUrl?: string;
   s?: {
     u?: string;
     gif?: string;
+    mp4?: string;
+    x?: number;
+    y?: number;
   };
+}
+
+interface RedditVideoInfo {
+  fallback_url?: string;
+  hls_url?: string;
+  dash_url?: string;
+  scrubber_media_url?: string;
+  width?: number;
+  height?: number;
+  duration?: number;
+  is_gif?: boolean;
+}
+
+interface RedditOembedInfo {
+  provider_name?: string;
+  title?: string;
+  thumbnail_url?: string;
+  html?: string;
+  width?: number;
+  height?: number;
+}
+
+interface RedditMediaContainer {
+  reddit_video?: RedditVideoInfo;
+  oembed?: RedditOembedInfo;
+  type?: string;
 }
 
 interface RedditPostData {
@@ -298,12 +334,17 @@ interface RedditPostData {
   selftext?: string;
   url?: string;
   url_overridden_by_dest?: string;
+  is_video?: boolean;
+  media?: RedditMediaContainer | null;
+  secure_media?: RedditMediaContainer | null;
+  crosspost_parent_list?: RedditPostData[];
   preview?: {
     images?: Array<{
       source?: {
         url?: string;
       };
     }>;
+    reddit_video_preview?: RedditVideoInfo;
   };
   media_metadata?: Record<string, RedditMediaMetadataItem>;
 }
@@ -435,7 +476,7 @@ export function extractHtmlText(html: string): string {
   return mainText || title;
 }
 
-function normalizeSafeImageUrl(rawUrl: string | undefined, baseUrl?: string): string | null {
+function normalizeSafeMediaUrl(rawUrl: string | undefined, baseUrl?: string): string | null {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
   const unescaped = rawUrl.replace(/&amp;/g, '&').trim();
   if (!unescaped) return null;
@@ -465,11 +506,14 @@ function normalizeSafeImageUrl(rawUrl: string | undefined, baseUrl?: string): st
   return parsed.toString();
 }
 
+const normalizeSafeImageUrl = normalizeSafeMediaUrl;
+
 function looksLikeDirectImageUrl(urlStr: string): boolean {
   try {
     const parsed = new URL(urlStr);
     const host = parsed.hostname.toLowerCase();
     const pathLower = parsed.pathname.toLowerCase();
+    if (/\.gifv(?:$|\?)/i.test(pathLower)) return false;
     return (
       /\.(?:png|jpe?g|webp|gif)(?:$|\?)/i.test(pathLower) ||
       host === 'i.redd.it' ||
@@ -501,21 +545,25 @@ export function extractRedditImagesFromPostData(
     });
   };
 
-  if (postData.media_metadata && typeof postData.media_metadata === 'object') {
-    for (const item of Object.values(postData.media_metadata)) {
-      if (item?.status && item.status !== 'valid') continue;
-      pushUrl(item?.s?.u || item?.s?.gif, altBase);
+  const sources = [postData, ...(postData.crosspost_parent_list ?? [])];
+  for (const source of sources) {
+    if (images.length >= maxImages) break;
+    if (source.media_metadata && typeof source.media_metadata === 'object') {
+      for (const item of Object.values(source.media_metadata)) {
+        if (item?.status && item.status !== 'valid') continue;
+        pushUrl(item?.s?.u || item?.s?.gif, altBase);
+      }
     }
-  }
 
-  const candidateDirect = postData.url_overridden_by_dest || postData.url;
-  if (candidateDirect && looksLikeDirectImageUrl(candidateDirect)) {
-    pushUrl(candidateDirect, altBase);
-  }
+    const candidateDirect = source.url_overridden_by_dest || source.url;
+    if (candidateDirect && looksLikeDirectImageUrl(candidateDirect)) {
+      pushUrl(candidateDirect, altBase);
+    }
 
-  if (Array.isArray(postData.preview?.images)) {
-    for (const img of postData.preview.images) {
-      pushUrl(img?.source?.url, altBase);
+    if (Array.isArray(source.preview?.images)) {
+      for (const img of source.preview.images) {
+        pushUrl(img?.source?.url, altBase);
+      }
     }
   }
 
@@ -529,6 +577,410 @@ export function extractRedditImages(payload: unknown, maxImages: number = 6): Th
   const postListing = payload[0] as RedditListing;
   const postData = postListing?.data?.children?.[0]?.data;
   return extractRedditImagesFromPostData(postData, maxImages);
+}
+
+function videoDedupeKey(video: ThreadVideo): string {
+  if (video.embedUrl) return video.embedUrl;
+  try {
+    const parsed = new URL(video.url);
+    parsed.searchParams.delete('source');
+    return parsed.toString();
+  } catch {
+    return video.url;
+  }
+}
+
+function sanitizeThreadVideo(video: ThreadVideo, baseUrl?: string): ThreadVideo | null {
+  const safeUrl = normalizeSafeMediaUrl(video.url, baseUrl);
+  if (!safeUrl) return null;
+
+  const safeEmbed = video.embedUrl ? normalizeSafeMediaUrl(video.embedUrl, baseUrl) : undefined;
+  if (video.embedUrl && !safeEmbed) return null;
+
+  const safeHls = video.hlsUrl ? normalizeSafeMediaUrl(video.hlsUrl, baseUrl) : undefined;
+  if (video.hlsUrl && !safeHls) return null;
+
+  const safeAudio = video.audioUrl ? normalizeSafeMediaUrl(video.audioUrl, baseUrl) : undefined;
+  if (video.audioUrl && !safeAudio) return null;
+
+  const safePoster = video.posterUrl ? normalizeSafeMediaUrl(video.posterUrl, baseUrl) : undefined;
+
+  return {
+    ...video,
+    url: safeUrl,
+    ...(safeEmbed ? { embedUrl: safeEmbed } : {}),
+    ...(safeHls ? { hlsUrl: safeHls } : {}),
+    ...(safeAudio ? { audioUrl: safeAudio } : {}),
+    ...(safePoster ? { posterUrl: safePoster } : {}),
+  };
+}
+
+function parseIso8601DurationSeconds(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.round(raw);
+  }
+  if (typeof raw !== 'string') return undefined;
+  const match = raw.trim().match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/i);
+  if (!match) return undefined;
+  const hours = Number(match[1] || 0);
+  const mins = Number(match[2] || 0);
+  const secs = Number(match[3] || 0);
+  const total = Math.round(hours * 3600 + mins * 60 + secs);
+  return total > 0 ? total : undefined;
+}
+
+export function extractRedditVideosFromPostData(
+  postData: RedditPostData | undefined,
+  maxVideos: number = 6,
+): ThreadVideo[] {
+  if (!postData) return [];
+  const defaultTitle = normalizeWhitespace(postData.title || '') || 'Reddit video';
+  const seen = new Set<string>();
+  const videos: ThreadVideo[] = [];
+
+  const pushVideo = (candidate: ThreadVideo | null) => {
+    if (!candidate || videos.length >= maxVideos) return;
+    const sanitized = sanitizeThreadVideo(candidate);
+    if (!sanitized) return;
+    const key = videoDedupeKey(sanitized);
+    if (seen.has(key)) return;
+    seen.add(key);
+    videos.push(sanitized);
+  };
+
+  const sources = [postData, ...(postData.crosspost_parent_list ?? [])];
+
+  for (const source of sources) {
+    if (videos.length >= maxVideos) break;
+    const sourceTitle = normalizeWhitespace(source.title || '') || defaultTitle;
+    const previewPoster =
+      normalizeSafeMediaUrl(source.preview?.images?.[0]?.source?.url) ?? undefined;
+
+    const redditVideoCandidates = [
+      source.secure_media?.reddit_video,
+      source.media?.reddit_video,
+      source.preview?.reddit_video_preview,
+    ];
+
+    for (const rv of redditVideoCandidates) {
+      if (!rv) continue;
+      const safeFallback = normalizeSafeMediaUrl(rv.fallback_url);
+      const safeHls = normalizeSafeMediaUrl(rv.hls_url);
+      const primaryUrl = safeFallback || safeHls;
+      if (!primaryUrl) continue;
+      pushVideo({
+        url: primaryUrl,
+        title: sourceTitle,
+        kind: safeFallback ? 'direct' : 'hls',
+        ...(safeHls ? { hlsUrl: safeHls } : {}),
+        posterUrl: previewPoster,
+        sourceHost: 'v.redd.it',
+        ...(typeof rv.width === 'number' && rv.width > 0 ? { width: Math.round(rv.width) } : {}),
+        ...(typeof rv.height === 'number' && rv.height > 0 ? { height: Math.round(rv.height) } : {}),
+        ...(typeof rv.duration === 'number' && rv.duration > 0
+          ? { durationSec: Math.round(rv.duration) }
+          : {}),
+        ...(rv.is_gif ? { isGif: true, hasAudio: false } : {}),
+      });
+    }
+
+    if (source.media_metadata && typeof source.media_metadata === 'object') {
+      for (const item of Object.values(source.media_metadata)) {
+        if (item?.status && item.status !== 'valid') continue;
+        const itemPoster = normalizeSafeMediaUrl(item?.s?.u) ?? previewPoster;
+        if (item?.s?.mp4) {
+          const safeMp4 = normalizeSafeMediaUrl(item.s.mp4);
+          if (safeMp4) {
+            pushVideo({
+              url: safeMp4,
+              title: sourceTitle,
+              kind: 'direct',
+              posterUrl: itemPoster,
+              sourceHost: 'i.redd.it',
+              ...(typeof item.s.x === 'number' && item.s.x > 0 ? { width: Math.round(item.s.x) } : {}),
+              ...(typeof item.s.y === 'number' && item.s.y > 0 ? { height: Math.round(item.s.y) } : {}),
+              ...(item.e === 'AnimatedImage' ? { isGif: true } : {}),
+            });
+          }
+        } else if (item?.hlsUrl) {
+          const safeHls = normalizeSafeMediaUrl(item.hlsUrl);
+          if (safeHls) {
+            pushVideo({
+              url: safeHls,
+              title: sourceTitle,
+              kind: 'hls',
+              posterUrl: itemPoster,
+              sourceHost: 'v.redd.it',
+            });
+          }
+        }
+      }
+    }
+
+    const externalUrl = normalizeSafeMediaUrl(source.url_overridden_by_dest || source.url);
+    if (externalUrl) {
+      const classified = classifyVideoUrl(externalUrl, sourceTitle, { posterUrl: previewPoster });
+      if (classified) pushVideo(classified);
+    }
+
+    for (const oembed of [source.secure_media?.oembed, source.media?.oembed]) {
+      if (!oembed?.html) continue;
+      const $embed = cheerio.load(oembed.html);
+      const iframeSrc = normalizeSafeMediaUrl($embed('iframe').attr('src'));
+      if (!iframeSrc) continue;
+      const oembedPoster = normalizeSafeMediaUrl(oembed.thumbnail_url) ?? previewPoster;
+      const classified = classifyVideoUrl(
+        iframeSrc,
+        normalizeWhitespace(oembed.title || '') || sourceTitle,
+        {
+          posterUrl: oembedPoster,
+          width: oembed.width,
+          height: oembed.height,
+        },
+      );
+      if (classified) pushVideo(classified);
+    }
+
+    if (typeof source.selftext === 'string' && source.selftext.includes('http')) {
+      for (const found of extractVideoUrlsFromText(source.selftext, maxVideos)) {
+        pushVideo({
+          ...found,
+          title: found.title || sourceTitle,
+        });
+      }
+    }
+  }
+
+  return videos;
+}
+
+export function extractRedditVideos(payload: unknown, maxVideos: number = 6): ThreadVideo[] {
+  if (!Array.isArray(payload) || payload.length === 0) {
+    return [];
+  }
+  const postListing = payload[0] as RedditListing;
+  const postData = postListing?.data?.children?.[0]?.data;
+  const videos = extractRedditVideosFromPostData(postData, maxVideos);
+  if (videos.length >= maxVideos) {
+    return videos;
+  }
+
+  const seen = new Set(videos.map(videoDedupeKey));
+  const commentsListing = payload[1] as RedditListing | undefined;
+  const topComments = commentsListing?.data?.children ?? [];
+
+  let scannedComments = 0;
+  const walkComments = (children: RedditThing[]) => {
+    for (const child of children) {
+      if (videos.length >= maxVideos || scannedComments >= 200) return;
+      if (child.kind !== 't1' || !child.data) continue;
+      scannedComments += 1;
+
+      const body = child.data.body;
+      if (
+        typeof body === 'string' &&
+        body.includes('http') &&
+        body !== '[deleted]' &&
+        body !== '[removed]'
+      ) {
+        const author =
+          typeof child.data.author === 'string' &&
+          child.data.author.trim() &&
+          child.data.author !== '[deleted]' &&
+          child.data.author !== '[removed]'
+            ? `u/${child.data.author.trim().replace(/^u\//, '')}`
+            : null;
+        for (const candidate of extractVideoUrlsFromText(body, maxVideos - videos.length)) {
+          const withTitle: ThreadVideo = {
+            ...candidate,
+            title: author ? `${candidate.title} (${author})` : candidate.title,
+          };
+          const sanitized = sanitizeThreadVideo(withTitle);
+          if (!sanitized) continue;
+          const key = videoDedupeKey(sanitized);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          videos.push(sanitized);
+          if (videos.length >= maxVideos) return;
+        }
+      }
+
+      if (
+        child.data.replies &&
+        typeof child.data.replies === 'object' &&
+        Array.isArray(child.data.replies.data?.children)
+      ) {
+        walkComments(child.data.replies.data.children);
+      }
+    }
+  };
+
+  walkComments(topComments);
+  return videos;
+}
+
+export function extractAudioUrlFromDashMpd(
+  mpdXml: string,
+  baseUrl: string,
+): { hasAudio: boolean; audioUrl: string | null } | null {
+  if (!mpdXml || !/<MPD\b/i.test(mpdXml)) {
+    return null;
+  }
+
+  const $ = cheerio.load(mpdXml, { xmlMode: true });
+  const candidates: Array<{ url: string; bandwidth: number }> = [];
+
+  $('AdaptationSet').each((_idx, el) => {
+    const $set = $(el);
+    const contentType = ($set.attr('contentType') || '').toLowerCase();
+    const setMime = ($set.attr('mimeType') || '').toLowerCase();
+    const hasAudioRep = $set
+      .find('Representation')
+      .toArray()
+      .some((rep) => ($(rep).attr('mimeType') || '').toLowerCase().startsWith('audio/'));
+    const hasAudioConfig = $set.find('AudioChannelConfiguration').length > 0;
+
+    if (
+      contentType !== 'audio' &&
+      !setMime.startsWith('audio/') &&
+      !hasAudioRep &&
+      !hasAudioConfig
+    ) {
+      return;
+    }
+
+    $set.find('Representation').each((_rIdx, rep) => {
+      const $rep = $(rep);
+      const baseText = normalizeWhitespace($rep.find('BaseURL').first().text());
+      if (!baseText) return;
+      const safeAudio = normalizeSafeMediaUrl(baseText, baseUrl);
+      if (!safeAudio) return;
+      const bw = Number($rep.attr('bandwidth') || '0');
+      candidates.push({
+        url: safeAudio,
+        bandwidth: Number.isFinite(bw) ? bw : 0,
+      });
+    });
+
+    if ($set.find('Representation').length === 0) {
+      const setBaseText = normalizeWhitespace($set.children('BaseURL').first().text());
+      const safeAudio = normalizeSafeMediaUrl(setBaseText, baseUrl);
+      if (safeAudio) {
+        candidates.push({ url: safeAudio, bandwidth: 0 });
+      }
+    }
+  });
+
+  if (candidates.length === 0) {
+    return { hasAudio: false, audioUrl: null };
+  }
+
+  candidates.sort((a, b) => b.bandwidth - a.bandwidth);
+  return { hasAudio: true, audioUrl: candidates[0].url };
+}
+
+function collectRedditDashUrls(payload: unknown): Map<string, string> {
+  const dashById = new Map<string, string>();
+  if (!Array.isArray(payload) || payload.length === 0) return dashById;
+  const postData = (payload[0] as RedditListing)?.data?.children?.[0]?.data;
+  if (!postData) return dashById;
+
+  const sources = [postData, ...(postData.crosspost_parent_list ?? [])];
+  for (const source of sources) {
+    const rvs = [
+      source.secure_media?.reddit_video,
+      source.media?.reddit_video,
+      source.preview?.reddit_video_preview,
+    ];
+    for (const rv of rvs) {
+      if (!rv?.dash_url) continue;
+      const safeDash = normalizeSafeMediaUrl(rv.dash_url);
+      if (!safeDash) continue;
+      try {
+        const parsed = new URL(safeDash);
+        if (parsed.hostname.toLowerCase() !== 'v.redd.it') continue;
+      } catch {
+        continue;
+      }
+      const id = extractRedditVideoId(safeDash);
+      if (id && !dashById.has(id)) {
+        dashById.set(id, safeDash);
+      }
+    }
+  }
+  return dashById;
+}
+
+export async function resolveRedditVideoAudioUrls(
+  videos: ThreadVideo[],
+  fetchFn: typeof fetch = fetch,
+  payload?: unknown,
+): Promise<ThreadVideo[]> {
+  const hasRedditVideo = videos.some(
+    (v) => v.sourceHost === 'v.redd.it' && !v.isGif && v.hasAudio !== false,
+  );
+  if (!hasRedditVideo) return videos;
+
+  const dashById = collectRedditDashUrls(payload);
+
+  return Promise.all(
+    videos.map(async (video): Promise<ThreadVideo> => {
+      if (video.sourceHost !== 'v.redd.it' || video.isGif || video.hasAudio === false) {
+        return video;
+      }
+      const id = extractRedditVideoId(video.url);
+      if (!id) return video;
+
+      const dashUrl = dashById.get(id) ?? `https://v.redd.it/${id}/DASHPlaylist.mpd`;
+      try {
+        const mpdRes = await fetchFn(dashUrl, {
+          method: 'GET',
+          signal: AbortSignal.timeout(2_000),
+          headers: { 'User-Agent': REDDIT_USER_AGENT },
+        });
+        if (mpdRes.ok) {
+          const mpdText = await readResponseWithLimit(mpdRes, 128 * 1024);
+          const parsedMpd = extractAudioUrlFromDashMpd(mpdText, dashUrl);
+          if (parsedMpd) {
+            if (parsedMpd.hasAudio && parsedMpd.audioUrl) {
+              return { ...video, hasAudio: true, audioUrl: parsedMpd.audioUrl };
+            }
+            const nextVideo: ThreadVideo = { ...video, hasAudio: false };
+            delete nextVideo.audioUrl;
+            return nextVideo;
+          }
+        }
+      } catch {
+        // Fall through to fast HEAD probe below
+      }
+
+      const candidates = deriveRedditAudioCandidates(video.url);
+      try {
+        const checks = await Promise.all(
+          candidates.map(async (candidate) => {
+            try {
+              const res = await fetchFn(candidate, {
+                method: 'HEAD',
+                signal: AbortSignal.timeout(1_500),
+                headers: { 'User-Agent': REDDIT_USER_AGENT },
+              });
+              return res.ok ? candidate : null;
+            } catch {
+              return null;
+            }
+          }),
+        );
+        const matched = checks.find((c): c is string => Boolean(c));
+        if (matched) {
+          return { ...video, hasAudio: true, audioUrl: matched };
+        }
+      } catch {
+        // Ignore probe failures and keep existing metadata
+      }
+
+      return video;
+    }),
+  );
 }
 
 export function extractHtmlImages(
@@ -575,6 +1027,211 @@ export function extractHtmlImages(
   });
 
   return images;
+}
+
+export function extractHtmlVideos(
+  html: string,
+  baseUrl: string,
+  maxVideos: number = 6,
+): ThreadVideo[] {
+  const $ = cheerio.load(html);
+  const pageTitle = normalizeWhitespace($('title').first().text()) || 'Page video';
+  const ogPoster =
+    normalizeSafeMediaUrl(
+      $('meta[property="og:image"]').attr('content') ||
+        $('meta[name="twitter:image"]').attr('content'),
+      baseUrl,
+    ) ?? undefined;
+  const ogVideoType = $('meta[property="og:video:type"]').attr('content')?.trim() || undefined;
+
+  const seen = new Set<string>();
+  const videos: ThreadVideo[] = [];
+
+  const pushVideo = (candidate: ThreadVideo | null) => {
+    if (!candidate || videos.length >= maxVideos) return;
+    const sanitized = sanitizeThreadVideo(candidate, baseUrl);
+    if (!sanitized) return;
+    const key = videoDedupeKey(sanitized);
+    if (seen.has(key)) return;
+    seen.add(key);
+    videos.push(sanitized);
+  };
+
+  // 1. OpenGraph & Twitter video meta tags
+  const metaVideoUrls = [
+    $('meta[property="og:video:secure_url"]').attr('content'),
+    $('meta[property="og:video:url"]').attr('content'),
+    $('meta[property="og:video"]').attr('content'),
+    $('meta[name="twitter:player:stream"]').attr('content'),
+    $('meta[name="twitter:player"]').attr('content'),
+  ];
+  for (const rawMetaUrl of metaVideoUrls) {
+    if (videos.length >= maxVideos) break;
+    const normalized = normalizeSafeMediaUrl(rawMetaUrl, baseUrl);
+    if (!normalized) continue;
+    const classified = classifyVideoUrl(normalized, pageTitle, {
+      posterUrl: ogPoster,
+      mimeType: ogVideoType,
+    });
+    if (classified) {
+      pushVideo(classified);
+    }
+  }
+
+  // 2. JSON-LD VideoObject nodes
+  $('script[type="application/ld+json"]').each((_idx, el) => {
+    if (videos.length >= maxVideos) return;
+    const rawJson = $(el).text();
+    if (!rawJson || !rawJson.includes('VideoObject')) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      return;
+    }
+
+    const walkJsonLd = (node: unknown) => {
+      if (videos.length >= maxVideos || !node || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (const item of node) walkJsonLd(item);
+        return;
+      }
+      const record = node as Record<string, unknown>;
+      const nodeType = record['@type'];
+      const isVideoObject =
+        nodeType === 'VideoObject' ||
+        (Array.isArray(nodeType) && nodeType.includes('VideoObject'));
+
+      if (isVideoObject) {
+        const ldTitle =
+          typeof record.name === 'string' && normalizeWhitespace(record.name)
+            ? normalizeWhitespace(record.name)
+            : pageTitle;
+        let ldPoster = ogPoster;
+        const thumb = record.thumbnailUrl;
+        if (typeof thumb === 'string') {
+          ldPoster = normalizeSafeMediaUrl(thumb, baseUrl) ?? ldPoster;
+        } else if (Array.isArray(thumb) && typeof thumb[0] === 'string') {
+          ldPoster = normalizeSafeMediaUrl(thumb[0], baseUrl) ?? ldPoster;
+        } else if (thumb && typeof thumb === 'object' && typeof (thumb as { url?: unknown }).url === 'string') {
+          ldPoster = normalizeSafeMediaUrl((thumb as { url: string }).url, baseUrl) ?? ldPoster;
+        }
+        const durationSec = parseIso8601DurationSeconds(record.duration);
+        const encodingFormat =
+          typeof record.encodingFormat === 'string' ? record.encodingFormat : undefined;
+
+        if (typeof record.contentUrl === 'string') {
+          const safeContent = normalizeSafeMediaUrl(record.contentUrl, baseUrl);
+          if (safeContent) {
+            const classified =
+              classifyVideoUrl(safeContent, ldTitle, {
+                posterUrl: ldPoster,
+                durationSec,
+                mimeType: encodingFormat,
+              }) ??
+              (!/\.(?:html?|php)(?:$|\?)/i.test(safeContent)
+                ? {
+                    url: safeContent,
+                    title: ldTitle,
+                    kind: 'direct' as const,
+                    posterUrl: ldPoster,
+                    sourceHost: new URL(safeContent).hostname.replace(/^www\./i, ''),
+                    ...(durationSec ? { durationSec } : {}),
+                  }
+                : null);
+            pushVideo(classified);
+          }
+        }
+        if (typeof record.embedUrl === 'string') {
+          const safeEmbed = normalizeSafeMediaUrl(record.embedUrl, baseUrl);
+          if (safeEmbed) {
+            pushVideo(
+              classifyVideoUrl(safeEmbed, ldTitle, {
+                posterUrl: ldPoster,
+                durationSec,
+              }),
+            );
+          }
+        }
+      }
+
+      for (const value of Object.values(record)) {
+        if (value && typeof value === 'object') {
+          walkJsonLd(value);
+        }
+      }
+    };
+
+    walkJsonLd(parsed);
+  });
+
+  // 3. Native HTML <video> and <source> elements
+  const scope = $('main, article, [role="main"]');
+  const videoEls = scope.length > 0 ? scope.find('video') : $('body video');
+  videoEls.each((_idx, el) => {
+    if (videos.length >= maxVideos) return;
+    const $video = $(el);
+    const poster =
+      normalizeSafeMediaUrl($video.attr('poster'), baseUrl) ?? ogPoster;
+    const videoTitle =
+      normalizeWhitespace($video.attr('title') || $video.attr('aria-label') || '') || pageTitle;
+
+    const candidates: Array<{ src: string; type?: string }> = [];
+    const directSrc = $video.attr('src') || $video.attr('data-src');
+    if (directSrc) {
+      candidates.push({ src: directSrc });
+    }
+    $video.find('source').each((_sIdx, sEl) => {
+      const sSrc = $(sEl).attr('src') || $(sEl).attr('data-src');
+      if (sSrc) {
+        candidates.push({ src: sSrc, type: $(sEl).attr('type') });
+      }
+    });
+
+    // Prefer MP4/WebM over HLS if a single <video> lists multiple <source> fallbacks
+    candidates.sort((a, b) => {
+      const aHls = /\.m3u8/i.test(a.src) || /mpegurl/i.test(a.type || '') ? 1 : 0;
+      const bHls = /\.m3u8/i.test(b.src) || /mpegurl/i.test(b.type || '') ? 1 : 0;
+      return aHls - bHls;
+    });
+
+    for (const candidate of candidates) {
+      const normalized = normalizeSafeMediaUrl(candidate.src, baseUrl);
+      if (!normalized) continue;
+      const classified =
+        classifyVideoUrl(normalized, videoTitle, {
+          posterUrl: poster,
+          mimeType: candidate.type || 'video/mp4',
+        }) ??
+        {
+          url: normalized,
+          title: videoTitle,
+          kind: 'direct' as const,
+          posterUrl: poster,
+          sourceHost: new URL(normalized).hostname.replace(/^www\./i, ''),
+        };
+      pushVideo(classified);
+      break;
+    }
+  });
+
+  // 4. Video embed <iframe> elements (strictly recognized video hosts only)
+  const iframeEls = scope.length > 0 ? scope.find('iframe') : $('body iframe');
+  iframeEls.each((_idx, el) => {
+    if (videos.length >= maxVideos) return;
+    const $iframe = $(el);
+    const rawSrc = $iframe.attr('src') || $iframe.attr('data-src');
+    const normalized = normalizeSafeMediaUrl(rawSrc, baseUrl);
+    if (!normalized) return;
+    const iframeTitle =
+      normalizeWhitespace($iframe.attr('title') || '') || pageTitle;
+    const classified = classifyVideoUrl(normalized, iframeTitle, { posterUrl: ogPoster });
+    if (classified && classified.kind === 'embed') {
+      pushVideo(classified);
+    }
+  });
+
+  return videos;
 }
 
 async function readResponseWithLimit(
@@ -629,6 +1286,7 @@ export interface FetchThreadResult {
   sourceLabel: string;
   charCount: number;
   images: ThreadImage[];
+  videos: ThreadVideo[];
 }
 
 const linkResultCache = new Map<string, { value: FetchThreadResult; expiresAt: number }>();
@@ -697,9 +1355,9 @@ async function fetchRedditViaOAuth(
   fetchFn: typeof fetch,
   clientId: string,
   clientSecret: string,
-): Promise<{ text: string; images: ThreadImage[] }> {
+): Promise<{ text: string; images: ThreadImage[]; videos: ThreadVideo[] }> {
   const token = await getRedditOAuthToken(fetchFn, clientId, clientSecret);
-  if (!token) return { text: '', images: [] };
+  if (!token) return { text: '', images: [], videos: [] };
 
   const postId = extractRedditPostId(url);
   let pathname = url.pathname.replace(/\/+$/, '');
@@ -721,24 +1379,30 @@ async function fetchRedditViaOAuth(
         Accept: 'application/json',
       },
     });
-    if (!res.ok) return { text: '', images: [] };
+    if (!res.ok) return { text: '', images: [], videos: [] };
     const text = await readResponseWithLimit(res, MAX_RESPONSE_BYTES);
     const parsed = JSON.parse(text);
+    const videos = await resolveRedditVideoAudioUrls(
+      extractRedditVideos(parsed),
+      fetchFn,
+      parsed,
+    );
     return {
       text: extractRedditThreadText(parsed),
       images: extractRedditImages(parsed),
+      videos,
     };
   } catch {
-    return { text: '', images: [] };
+    return { text: '', images: [], videos: [] };
   }
 }
 
 export async function fetchRedditViaArchive(
   postId: string,
   fetchFn: typeof fetch = fetch,
-): Promise<{ text: string; images: ThreadImage[] }> {
+): Promise<{ text: string; images: ThreadImage[]; videos: ThreadVideo[] }> {
   if (!/^[a-z0-9]{4,12}$/i.test(postId)) {
-    return { text: '', images: [] };
+    return { text: '', images: [], videos: [] };
   }
 
   const encodedId = encodeURIComponent(postId);
@@ -766,14 +1430,14 @@ export async function fetchRedditViaArchive(
     ]);
 
     if (!postRes.ok) {
-      return { text: '', images: [] };
+      return { text: '', images: [], videos: [] };
     }
 
     const postText = await readResponseWithLimit(postRes, MAX_RESPONSE_BYTES);
     const postJson = JSON.parse(postText) as { data?: RedditPostData[] };
     const postData = postJson?.data?.[0];
     if (!postData) {
-      return { text: '', images: [] };
+      return { text: '', images: [], videos: [] };
     }
 
     let commentNodes: RedditThing[] = [];
@@ -792,10 +1456,7 @@ export async function fetchRedditViaArchive(
           children: [
             {
               kind: 't3',
-              data: {
-                title: postData.title,
-                selftext: postData.selftext,
-              },
+              data: postData,
             },
           ],
         },
@@ -809,19 +1470,25 @@ export async function fetchRedditViaArchive(
     ];
 
     const extracted = extractRedditThreadText(syntheticListing);
-    if (!extracted) return { text: '', images: [] };
+    if (!extracted) return { text: '', images: [], videos: [] };
 
     const images = extractRedditImagesFromPostData(postData);
+    const videos = await resolveRedditVideoAudioUrls(
+      extractRedditVideos(syntheticListing),
+      fetchFn,
+      syntheticListing,
+    );
 
     if (commentNodes.length === 0) {
       return {
         text: `${extracted}\n\n[Note: Comments for this very recent Reddit post are not yet indexed in the public archive, so only the post text is included.]`,
         images,
+        videos,
       };
     }
-    return { text: extracted, images };
+    return { text: extracted, images, videos };
   } catch {
-    return { text: '', images: [] };
+    return { text: '', images: [], videos: [] };
   }
 }
 
@@ -867,7 +1534,10 @@ export async function fetchAndExtractThreadFromUrl(
         clientId,
         clientSecret,
       );
-      if (oauthRes.text.length >= MIN_EXTRACTED_CHARS) {
+      if (
+        oauthRes.text.length >= MIN_EXTRACTED_CHARS ||
+        (oauthRes.text.length > 0 && oauthRes.videos.length > 0)
+      ) {
         const { text } = truncateThreadInput(oauthRes.text);
         const clamped = text.slice(0, MAX_THREAD_CHARS);
         return {
@@ -875,6 +1545,7 @@ export async function fetchAndExtractThreadFromUrl(
           sourceLabel: currentUrl.hostname.replace(/^www\./i, ''),
           charCount: clamped.length,
           images: oauthRes.images,
+          videos: oauthRes.videos,
         };
       }
     }
@@ -949,6 +1620,7 @@ export async function fetchAndExtractThreadFromUrl(
     const isFinalReddit = isRedditHostname(finalUrl.hostname);
     let extracted = '';
     let images: ThreadImage[] = [];
+    let videos: ThreadVideo[] = [];
 
     if (!directFetchFailed && response && response.ok) {
       const bodyText = await readResponseWithLimit(response, MAX_RESPONSE_BYTES);
@@ -957,17 +1629,25 @@ export async function fetchAndExtractThreadFromUrl(
           const parsedJson = JSON.parse(bodyText);
           extracted = extractRedditThreadText(parsedJson);
           images = extractRedditImages(parsedJson);
+          videos = await resolveRedditVideoAudioUrls(
+            extractRedditVideos(parsedJson),
+            fetchFn,
+            parsedJson,
+          );
         } catch {
           extracted = '';
           images = [];
+          videos = [];
         }
       } else {
         const contentType = (response.headers.get('content-type') || '').toLowerCase();
         if (contentType.includes('text/plain')) {
           extracted = normalizeWhitespace(bodyText);
+          videos = extractVideoUrlsFromText(bodyText);
         } else {
           extracted = extractHtmlText(bodyText);
           images = extractHtmlImages(bodyText, finalUrl.toString());
+          videos = extractHtmlVideos(bodyText, finalUrl.toString());
         }
       }
     }
@@ -979,12 +1659,22 @@ export async function fetchAndExtractThreadFromUrl(
           archivePromise && postId === postIdHint
             ? await archivePromise
             : await fetchRedditViaArchive(postId, fetchFn);
-        extracted = archiveRes.text;
-        images = archiveRes.images;
+        if (archiveRes.text.length > extracted.length) {
+          extracted = archiveRes.text;
+        }
+        if (images.length === 0 && archiveRes.images.length > 0) {
+          images = archiveRes.images;
+        }
+        if (videos.length === 0 && archiveRes.videos.length > 0) {
+          videos = archiveRes.videos;
+        }
       }
     }
 
-    if (extracted.length < MIN_EXTRACTED_CHARS) {
+    const hasEnoughContent =
+      extracted.length >= MIN_EXTRACTED_CHARS ||
+      (extracted.length > 0 && videos.length > 0);
+    if (!hasEnoughContent) {
       throw new LinkFetchError();
     }
 
@@ -996,6 +1686,7 @@ export async function fetchAndExtractThreadFromUrl(
       sourceLabel: finalUrl.hostname.replace(/^www\./i, ''),
       charCount: clamped.length,
       images,
+      videos,
     };
   };
 

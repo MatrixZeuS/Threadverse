@@ -47,6 +47,24 @@ export interface ThreadImage {
   alt: string;
 }
 
+export type ThreadVideoKind = 'direct' | 'embed' | 'hls' | 'link';
+
+export interface ThreadVideo {
+  url: string;
+  title: string;
+  kind: ThreadVideoKind;
+  posterUrl?: string;
+  embedUrl?: string;
+  hlsUrl?: string;
+  audioUrl?: string;
+  hasAudio?: boolean;
+  sourceHost?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  isGif?: boolean;
+}
+
 export interface RawThreadSummary {
   title: string;
   tldr: string;
@@ -108,6 +126,7 @@ export interface HistoryEntry {
   sourceUrl?: string;
   sourceLabel?: string;
   images?: ThreadImage[];
+  videos?: ThreadVideo[];
   pinned?: boolean;
   checkedActions?: number[];
   notes?: string;

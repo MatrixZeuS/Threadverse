@@ -12,6 +12,7 @@ import type {
   SummaryOptions,
   ThreadImage,
   ThreadSummary,
+  ThreadVideo,
   WebSearchResponse,
 } from './types/thread';
 import {
@@ -33,6 +34,7 @@ import {
 } from './utils/storage';
 import {
   extractImageUrlsFromText,
+  extractVideoUrlsFromText,
   isSingleHttpUrl,
   truncateThreadInput,
 } from './utils/threadParser';
@@ -156,6 +158,7 @@ export default function App() {
   const [activeSourceUrl, setActiveSourceUrl] = useState<string | null>(null);
   const [activeSourceLabel, setActiveSourceLabel] = useState<string | null>(null);
   const [activeImages, setActiveImages] = useState<ThreadImage[]>([]);
+  const [activeVideos, setActiveVideos] = useState<ThreadVideo[]>([]);
   const [checkedActions, setCheckedActions] = useState<number[]>([]);
   const [activeNotes, setActiveNotes] = useState('');
   const [followUps, setFollowUps] = useState<FollowUpTurn[]>([]);
@@ -221,6 +224,8 @@ export default function App() {
         'https://www.reddit.com/r/BuyItForLife/comments/ergo200/best_ergonomic_office_chair_under_200/',
       );
       setActiveSourceLabel('r/BuyItForLife');
+      setActiveImages([]);
+      setActiveVideos([]);
       setCurrentSummary(ERGO_CHAIR_SAMPLE_SUMMARY);
       setCurrentProvider('Gemini');
       setIsRestoredFromHistory(false);
@@ -484,6 +489,7 @@ export default function App() {
     setActiveSourceUrl(null);
     setActiveSourceLabel(null);
     setActiveImages([]);
+    setActiveVideos([]);
     setCheckedActions([]);
     setActiveNotes('');
     setSelectedMention(null);
@@ -563,6 +569,10 @@ export default function App() {
         response.images && response.images.length > 0
           ? response.images
           : extractImageUrlsFromText(response.source_text);
+      const resolvedVideos =
+        response.videos && response.videos.length > 0
+          ? response.videos
+          : extractVideoUrlsFromText(response.source_text);
 
       const entry: HistoryEntry = {
         id: createId(),
@@ -573,6 +583,7 @@ export default function App() {
         sourceUrl: resolvedMode === 'link' ? payloadInput : undefined,
         sourceLabel: resolvedMode === 'link' ? response.source_label : undefined,
         images: resolvedImages,
+        videos: resolvedVideos,
         checkedActions: [],
         notes: '',
         result: response.result,
@@ -590,6 +601,7 @@ export default function App() {
       setActiveSourceUrl(resolvedMode === 'link' ? payloadInput : null);
       setActiveSourceLabel(resolvedMode === 'link' ? response.source_label : null);
       setActiveImages(resolvedImages);
+      setActiveVideos(resolvedVideos);
       setCheckedActions([]);
       setActiveNotes('');
       setSelectedMention(null);
@@ -653,6 +665,7 @@ export default function App() {
     setCurrentProvider(entry.provider);
     setActiveSourceText(entry.input);
     setActiveImages(entry.images ?? extractImageUrlsFromText(entry.input));
+    setActiveVideos(entry.videos ?? extractVideoUrlsFromText(entry.input));
     setCheckedActions(entry.checkedActions ?? []);
     setActiveNotes(entry.notes ?? '');
     setSelectedMention(null);
@@ -877,6 +890,7 @@ export default function App() {
                 sourceLabel={activeSourceLabel}
                 sourceChars={activeSourceLabel ? activeSourceText.length : null}
                 images={activeImages}
+                videos={activeVideos}
                 checkedActions={checkedActions}
                 notes={activeNotes}
                 onChangeNotes={handleChangeNotes}

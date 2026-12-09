@@ -3,16 +3,21 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
   buildRedditJsonUrl,
+  extractAudioUrlFromDashMpd,
   extractHtmlImages,
   extractHtmlText,
+  extractHtmlVideos,
   extractRedditImages,
   extractRedditImagesFromPostData,
   extractRedditPostId,
   extractRedditThreadText,
+  extractRedditVideos,
+  extractRedditVideosFromPostData,
   fetchAndExtractThreadFromUrl,
   isBlockedIp,
   LinkFetchError,
   LinkValidationError,
+  resolveRedditVideoAudioUrls,
   validateSafeHttpUrl,
 } from '../server/linkFetcher.ts';
 import { RateLimiter, SEARCHES_PER_HOUR } from '../server/rateLimiter.ts';
@@ -399,6 +404,240 @@ test('extractRedditImages and extractHtmlImages extract safe unescaped images an
   });
   assert.equal(fetched.images.length, 2);
   assert.equal(fetched.images[1].url, 'https://example.com/images/chart.png');
+});
+
+test('extractRedditVideos and extractHtmlVideos extract Reddit native, crosspost, archive, comment, and HTML videos safely', async () => {
+  const redditPayload = [
+    {
+      data: {
+        children: [
+          {
+            data: {
+              title: 'Chair wobble test',
+              is_video: true,
+              secure_media: {
+                reddit_video: {
+                  fallback_url: 'https://v.redd.it/wobble1/DASH_720.mp4?source=fallback',
+                  hls_url: 'https://v.redd.it/wobble1/HLSPlaylist.m3u8',
+                  width: 1280,
+                  height: 720,
+                  duration: 24,
+                  is_gif: false,
+                },
+              },
+              media: {
+                reddit_video: {
+                  fallback_url: 'https://v.redd.it/wobble1/DASH_720.mp4',
+                },
+              },
+              preview: {
+                images: [
+                  {
+                    source: {
+                      url: 'https://external-preview.redd.it/poster1.jpg?auto=webp&amp;s=123',
+                    },
+                  },
+                ],
+              },
+              media_metadata: {
+                anim1: {
+                  status: 'valid',
+                  e: 'AnimatedImage',
+                  s: {
+                    u: 'https://preview.redd.it/anim1.gif?s=1',
+                    mp4: 'https://preview.redd.it/anim1.mp4?s=1&amp;v=1',
+                    x: 640,
+                    y: 360,
+                  },
+                },
+              },
+              crosspost_parent_list: [
+                {
+                  title: 'Original teardown',
+                  url_overridden_by_dest: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
+    {
+      data: {
+        children: [
+          {
+            kind: 't1',
+            data: {
+              author: 'fixer_pro',
+              score: 51,
+              body: 'Here is the repair clip: https://streamable.com/fix123 and blocked http://127.0.0.1/evil.mp4',
+            },
+          },
+        ],
+      },
+    },
+  ];
+
+  const redditVideos = extractRedditVideos(redditPayload);
+  assert.equal(redditVideos.length, 4);
+  assert.equal(redditVideos[0].url, 'https://v.redd.it/wobble1/DASH_720.mp4?source=fallback');
+  assert.equal(redditVideos[0].kind, 'direct');
+  assert.equal(redditVideos[0].durationSec, 24);
+  assert.equal(redditVideos[0].posterUrl, 'https://external-preview.redd.it/poster1.jpg?auto=webp&s=123');
+  assert.equal(redditVideos[1].url, 'https://preview.redd.it/anim1.mp4?s=1&v=1');
+  assert.equal(redditVideos[1].isGif, true);
+  assert.equal(redditVideos[2].embedUrl, 'https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0');
+  assert.equal(redditVideos[3].embedUrl, 'https://streamable.com/e/fix123');
+  assert.match(redditVideos[3].title, /u\/fixer_pro/);
+
+  const blockedVideos = extractRedditVideosFromPostData({
+    title: 'SSRF attempt',
+    secure_media: {
+      reddit_video: {
+        fallback_url: 'http://169.254.169.254/latest/meta-data.mp4',
+      },
+    },
+  });
+  assert.deepEqual(blockedVideos, []);
+
+  const html = `
+    <html>
+      <head>
+        <title>Keyboard Sound Test</title>
+        <meta property="og:image" content="https://cdn.example.com/kb-poster.jpg" />
+        <meta property="og:video" content="https://cdn.example.com/sound-test.mp4" />
+        <script type="application/ld+json">
+          {"@context":"https://schema.org","@type":"VideoObject","name":"Typing Demo","contentUrl":"https://cdn.example.com/typing.webm","duration":"PT1M15S"}
+        </script>
+      </head>
+      <body>
+        <main>
+          <p>Long detailed review text exceeding minimum extraction length so HTML video extraction runs cleanly.</p>
+          <video poster="/posters/local.jpg">
+            <source src="/media/close-up.mp4" type="video/mp4" />
+          </video>
+          <iframe src="https://player.vimeo.com/video/98765432" title="Vimeo test"></iframe>
+          <iframe src="https://ads.example.com/tracker.html" title="Ad frame"></iframe>
+          <video src="http://localhost:9000/private.mp4"></video>
+        </main>
+      </body>
+    </html>
+  `;
+
+  const htmlVideos = extractHtmlVideos(html, 'https://example.com/review');
+  assert.equal(htmlVideos.length, 4);
+  assert.equal(htmlVideos[0].url, 'https://cdn.example.com/sound-test.mp4');
+  assert.equal(htmlVideos[0].posterUrl, 'https://cdn.example.com/kb-poster.jpg');
+  assert.equal(htmlVideos[1].url, 'https://cdn.example.com/typing.webm');
+  assert.equal(htmlVideos[1].durationSec, 75);
+  assert.equal(htmlVideos[2].url, 'https://example.com/media/close-up.mp4');
+  assert.equal(htmlVideos[2].posterUrl, 'https://example.com/posters/local.jpg');
+  assert.equal(htmlVideos[3].embedUrl, 'https://player.vimeo.com/video/98765432');
+
+  const fetched = await fetchAndExtractThreadFromUrl('https://example.com/review', {
+    fetchFn: async () =>
+      new Response(html, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      }),
+    dnsLookup: PUBLIC_DNS,
+  });
+  assert.equal(fetched.videos.length, 4);
+
+  const archiveVideoFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('www.reddit.com')) {
+      return new Response('<html><title>Blocked</title></html>', {
+        status: 403,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (url.includes('/api/posts/ids')) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              title: 'Monitor backlight bleed clip',
+              selftext: 'Recording from phone camera.',
+              secure_media: {
+                reddit_video: {
+                  fallback_url: 'https://v.redd.it/bleed99/DASH_480.mp4?source=fallback',
+                  duration: 12,
+                },
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ data: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const archiveVideoRes = await fetchAndExtractThreadFromUrl(
+    'https://www.reddit.com/r/Monitors/comments/abc99/bleed_clip/',
+    {
+      fetchFn: archiveVideoFetch,
+      dnsLookup: PUBLIC_DNS,
+      redditCredentials: null,
+    },
+  );
+  assert.equal(archiveVideoRes.videos.length, 1);
+  assert.equal(archiveVideoRes.videos[0].url, 'https://v.redd.it/bleed99/DASH_480.mp4?source=fallback');
+
+  assert.equal(redditVideos[0].hlsUrl, 'https://v.redd.it/wobble1/HLSPlaylist.m3u8');
+
+  const mpdWithAudio = `<?xml version="1.0" encoding="UTF-8"?>
+    <MPD xmlns="urn:mpeg:dash:schema:mpd:2011">
+      <Period>
+        <AdaptationSet contentType="video"><Representation bandwidth="1000000"><BaseURL>DASH_720.mp4</BaseURL></Representation></AdaptationSet>
+        <AdaptationSet contentType="audio" mimeType="audio/mp4">
+          <Representation bandwidth="64000"><BaseURL>DASH_AUDIO_64.mp4</BaseURL></Representation>
+          <Representation bandwidth="128000"><BaseURL>DASH_AUDIO_128.mp4</BaseURL></Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>`;
+  const parsedMpd = extractAudioUrlFromDashMpd(mpdWithAudio, 'https://v.redd.it/wobble1/DASHPlaylist.mpd');
+  assert.deepEqual(parsedMpd, {
+    hasAudio: true,
+    audioUrl: 'https://v.redd.it/wobble1/DASH_AUDIO_128.mp4',
+  });
+
+  const mpdSilent = `<?xml version="1.0" encoding="UTF-8"?>
+    <MPD xmlns="urn:mpeg:dash:schema:mpd:2011">
+      <Period>
+        <AdaptationSet contentType="video"><Representation bandwidth="1000000"><BaseURL>DASH_720.mp4</BaseURL></Representation></AdaptationSet>
+      </Period>
+    </MPD>`;
+  assert.deepEqual(
+    extractAudioUrlFromDashMpd(mpdSilent, 'https://v.redd.it/silent1/DASHPlaylist.mpd'),
+    { hasAudio: false, audioUrl: null },
+  );
+
+  // When MPD fails (404), HEAD probe resolves DASH_audio.mp4 cleanly
+  const resolvedViaHead = await resolveRedditVideoAudioUrls(
+    [
+      {
+        url: 'https://v.redd.it/clip77/DASH_720.mp4?source=fallback',
+        title: 'Clip 77',
+        kind: 'direct',
+        hlsUrl: 'https://v.redd.it/clip77/HLSPlaylist.m3u8',
+        sourceHost: 'v.redd.it',
+      },
+    ],
+    async (input, init) => {
+      const url = String(input);
+      if (init?.method === 'HEAD' && url.endsWith('/DASH_audio.mp4')) {
+        return new Response(null, { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  assert.equal(resolvedViaHead[0].hasAudio, true);
+  assert.equal(resolvedViaHead[0].audioUrl, 'https://v.redd.it/clip77/DASH_audio.mp4');
 });
 
 test('RateLimiter enforces 8 summaries/hr, 30 asks/hr, and global DAILY_LIMIT', () => {
