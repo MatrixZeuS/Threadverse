@@ -16,11 +16,19 @@ import type {
 } from '../src/types/thread.ts';
 import {
   buildSummarySystemPrompt,
+  buildSummaryUserMessage,
   extractJsonObject,
   finalizeSummary,
   parseRawSummaryJson,
   stripCodeFences,
 } from '../src/utils/threadParser.ts';
+import {
+  buildLanguagePromptRule,
+  buildLanguageRewriteInstruction,
+  formatLanguageFallbackNote,
+  LOCALIZED_LABELS,
+  measureTargetScriptRatio,
+} from '../src/utils/i18n.ts';
 import {
   buildGoogleSearchUrl,
   formatDisplayDomain,
@@ -33,6 +41,7 @@ export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 export const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
 export const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-20b';
 export const BACKUP_GROQ_MODEL = 'openai/gpt-oss-120b';
+export const LAST_RESORT_GROQ_MODEL = 'llama-3.1-8b-instant';
 export const DEFAULT_GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
 export const DEFAULT_NVIDIA_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
 export const FAST_BACKUP_NVIDIA_MODEL = 'google/gemma-3-12b-it';
@@ -322,6 +331,7 @@ export interface ServerCallParams {
   systemPrompt: string;
   messages: ChatMessage[];
   jsonMode?: boolean;
+  preferStrongModel?: boolean;
 }
 
 export interface ServerCallResult {
@@ -953,9 +963,18 @@ export function createGroqCaller(
       ? `${params.systemPrompt}\n\nReturn ONLY a valid JSON object. No markdown, no code fences, no commentary.`
       : params.systemPrompt;
 
-    const candidates: string[] = [primaryModel];
-    if (!candidates.includes(DEFAULT_GROQ_MODEL)) candidates.push(DEFAULT_GROQ_MODEL);
-    if (!candidates.includes(BACKUP_GROQ_MODEL)) candidates.push(BACKUP_GROQ_MODEL);
+    const candidates: string[] = [];
+    if (params.preferStrongModel) {
+      // Strongest available model first for non-English scripts; smallest models only last resort
+      if (!candidates.includes(BACKUP_GROQ_MODEL)) candidates.push(BACKUP_GROQ_MODEL);
+      if (!candidates.includes(primaryModel)) candidates.push(primaryModel);
+      if (!candidates.includes(DEFAULT_GROQ_MODEL)) candidates.push(DEFAULT_GROQ_MODEL);
+      if (!candidates.includes(LAST_RESORT_GROQ_MODEL)) candidates.push(LAST_RESORT_GROQ_MODEL);
+    } else {
+      candidates.push(primaryModel);
+      if (!candidates.includes(DEFAULT_GROQ_MODEL)) candidates.push(DEFAULT_GROQ_MODEL);
+      if (!candidates.includes(BACKUP_GROQ_MODEL)) candidates.push(BACKUP_GROQ_MODEL);
+    }
 
     const sendRequest = async (
       model: string,
@@ -1423,7 +1442,9 @@ export function createServerModelCaller(deps?: {
   };
 
   return async function callModel(params: ServerCallParams): Promise<ServerCallResult> {
-    const defaultOrder: ActualProvider[] = ['Gemini', 'Groq', 'OpenRouter', 'NVIDIA'];
+    const defaultOrder: ActualProvider[] = params.preferStrongModel
+      ? ['Gemini', 'OpenRouter', 'Groq', 'NVIDIA']
+      : ['Gemini', 'Groq', 'OpenRouter', 'NVIDIA'];
     const baseOrder: ActualProvider[] = deps?.autoPrimary
       ? [deps.autoPrimary, ...defaultOrder.filter((p) => p !== deps.autoPrimary)]
       : defaultOrder;
@@ -1497,14 +1518,175 @@ function buildSummaryCacheKey(sourceText: string, options: SummaryOptions): stri
     .digest('hex');
 }
 
+function hasTargetScriptCoverage(
+  raw: ReturnType<typeof parseRawSummaryJson>,
+  language: SummaryLanguage,
+): boolean {
+  if (language === 'English') return true;
+  const ratio = measureTargetScriptRatio([raw.tldr, ...raw.agreement], language);
+  return ratio >= 0.4;
+}
+
+async function translateSummaryStringsServer(params: {
+  raw: ReturnType<typeof parseRawSummaryJson>;
+  language: SummaryLanguage;
+  callModel: (p: ServerCallParams) => Promise<ServerCallResult>;
+}): Promise<{ raw: ReturnType<typeof parseRawSummaryJson>; provider: ActualProvider } | null> {
+  const { raw, language, callModel } = params;
+  const translatablePayload = {
+    title: raw.title,
+    tldr: raw.tldr,
+    agreement: raw.agreement,
+    disagreements: raw.disagreements.map((d) => ({
+      topic: d.topic,
+      sides: d.sides,
+    })),
+    best_answer: raw.best_answer
+      ? { summary: raw.best_answer.summary, why: raw.best_answer.why }
+      : null,
+    mentioned_notes: raw.mentioned_items.map((m) => m.note),
+    caveats: raw.caveats,
+    action_items: raw.action_items ?? [],
+    comparisons: (raw.comparisons ?? []).map((c) => ({
+      aspect: c.aspect,
+      details: c.options.map((o) => o.detail),
+    })),
+  };
+
+  const systemPrompt = `You are a precise translator. Translate all human-readable string values in the JSON object into ${language} using the ${language} script.
+Keep the exact JSON structure and English JSON keys unchanged.
+Keep product, brand, and place names as written in English/original text where appropriate.
+Return ONLY the translated JSON object.`;
+
+  const userPrompt = `Translate every string value in this JSON into ${language} using its own script, preserving the exact JSON structure and array lengths:\n\n${JSON.stringify(translatablePayload)}`;
+
+  try {
+    const translatedRes = await callModel({
+      systemPrompt,
+      messages: [{ role: 'user', content: userPrompt }],
+      jsonMode: true,
+      preferStrongModel: true,
+    });
+    const parsed = JSON.parse(extractJsonObject(translatedRes.text)) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+
+    const toStringArray = (val: unknown, fallback: string[]): string[] =>
+      Array.isArray(val) && val.every((x) => typeof x === 'string')
+        ? val.map((x) => x.trim()).filter((x) => x.length > 0)
+        : fallback;
+
+    const translatedTitle =
+      typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : raw.title;
+    const translatedTldr =
+      typeof parsed.tldr === 'string' && parsed.tldr.trim() ? parsed.tldr.trim() : raw.tldr;
+    const translatedAgreement = toStringArray(parsed.agreement, raw.agreement);
+
+    const parsedDisagreements = Array.isArray(parsed.disagreements) ? parsed.disagreements : null;
+    const translatedDisagreements = parsedDisagreements
+      ? raw.disagreements.map((orig, idx) => {
+          const item = parsedDisagreements[idx] as Record<string, unknown> | undefined;
+          if (!item || typeof item !== 'object') return orig;
+          const topic =
+            typeof item.topic === 'string' && item.topic.trim() ? item.topic.trim() : orig.topic;
+          const sidesRaw = Array.isArray(item.sides)
+            ? item.sides.map((s, sIdx) =>
+                typeof s === 'string' && s.trim() ? s.trim() : orig.sides[sIdx] ?? '',
+              )
+            : orig.sides;
+          return {
+            topic,
+            sides: sidesRaw.length >= 2 ? sidesRaw : orig.sides,
+          };
+        })
+      : raw.disagreements;
+
+    let translatedBest = raw.best_answer;
+    if (raw.best_answer && parsed.best_answer && typeof parsed.best_answer === 'object') {
+      const ba = parsed.best_answer as Record<string, unknown>;
+      translatedBest = {
+        summary:
+          typeof ba.summary === 'string' && ba.summary.trim()
+            ? ba.summary.trim()
+            : raw.best_answer.summary,
+        why:
+          typeof ba.why === 'string' && ba.why.trim() ? ba.why.trim() : raw.best_answer.why,
+      };
+    }
+
+    const notesArr = Array.isArray(parsed.mentioned_notes) ? parsed.mentioned_notes : [];
+    const translatedMentioned = raw.mentioned_items.map((item, idx) => {
+      const note = notesArr[idx];
+      return {
+        ...item,
+        note: typeof note === 'string' && note.trim() ? note.trim() : item.note,
+      };
+    });
+
+    const translatedComparisons = (raw.comparisons ?? []).map((comp, idx) => {
+      const tComp = Array.isArray(parsed.comparisons)
+        ? (parsed.comparisons[idx] as Record<string, unknown> | undefined)
+        : undefined;
+      if (!tComp || typeof tComp !== 'object') return comp;
+      const aspect =
+        typeof tComp.aspect === 'string' && tComp.aspect.trim()
+          ? tComp.aspect.trim()
+          : comp.aspect;
+      const details = Array.isArray(tComp.details) ? tComp.details : [];
+      return {
+        aspect,
+        options: comp.options.map((opt, oIdx) => ({
+          name: opt.name,
+          detail:
+            typeof details[oIdx] === 'string' && String(details[oIdx]).trim()
+              ? String(details[oIdx]).trim()
+              : opt.detail,
+        })),
+      };
+    });
+
+    const merged: ReturnType<typeof parseRawSummaryJson> = {
+      ...raw,
+      title: translatedTitle,
+      tldr: translatedTldr,
+      agreement: translatedAgreement,
+      disagreements: translatedDisagreements,
+      best_answer: translatedBest,
+      mentioned_items: translatedMentioned,
+      caveats: toStringArray(parsed.caveats, raw.caveats),
+      action_items: toStringArray(parsed.action_items, raw.action_items ?? []),
+      comparisons: translatedComparisons,
+      // Keep original key_quotes, mentioned_items[].name, and highlighted_words untouched
+      // so source-text anti-hallucination checks stay accurate.
+      key_quotes: raw.key_quotes,
+      highlighted_words: raw.highlighted_words,
+    };
+
+    if (!hasTargetScriptCoverage(merged, language)) {
+      return null;
+    }
+
+    return { raw: merged, provider: translatedRes.provider };
+  } catch {
+    return null;
+  }
+}
+
 export async function summarizeThreadServer(params: {
   sourceText: string;
   options: SummaryOptions;
   config?: ServerAiConfig;
   geminiCaller?: GeminiCallerFn;
+  groqCaller?: GroqCallerFn;
+  openrouterCaller?: OpenRouterCallerFn;
   nvidiaCaller?: NvidiaCallerFn;
 }): Promise<{ summary: ThreadSummary; provider: ActualProvider }> {
-  const useCache = !params.geminiCaller && !params.nvidiaCaller;
+  const useCache =
+    !params.geminiCaller &&
+    !params.groqCaller &&
+    !params.openrouterCaller &&
+    !params.nvidiaCaller;
   const cacheKey = useCache ? buildSummaryCacheKey(params.sourceText, params.options) : '';
 
   if (useCache) {
@@ -1520,14 +1702,17 @@ export async function summarizeThreadServer(params: {
   const callModel = createServerModelCaller({
     config: params.config,
     geminiCaller: params.geminiCaller,
+    groqCaller: params.groqCaller,
+    openrouterCaller: params.openrouterCaller,
     nvidiaCaller: params.nvidiaCaller,
   });
 
+  const preferStrongModel = params.options.language !== 'English';
   const systemPrompt = buildSummarySystemPrompt(params.options);
   const baseMessages: ChatMessage[] = [
     {
       role: 'user',
-      content: `Here is the discussion thread text:\n\n${params.sourceText}`,
+      content: buildSummaryUserMessage(params.sourceText, params.options.language),
     },
   ];
 
@@ -1549,44 +1734,105 @@ export async function summarizeThreadServer(params: {
     systemPrompt,
     messages: baseMessages,
     jsonMode: true,
+    preferStrongModel,
   });
 
+  let parsedRaw: ReturnType<typeof parseRawSummaryJson>;
+  let parsedText = first.text;
+  let parsedProvider: ActualProvider = first.provider;
+
   try {
-    const raw = parseRawSummaryJson(first.text);
-    return storeResult({
-      summary: finalizeSummary(raw, params.sourceText),
-      provider: first.provider,
-    });
+    parsedRaw = parseRawSummaryJson(first.text);
   } catch (err) {
     if (!(err instanceof Error) || err.message !== 'MALFORMED_JSON') {
       throw err;
     }
+    const retry = await callModel({
+      systemPrompt,
+      messages: [
+        ...baseMessages,
+        { role: 'assistant', content: first.text },
+        {
+          role: 'user',
+          content: `${buildLanguagePromptRule(params.options.language)}\n\nYour last reply was not valid JSON. Reply with only the JSON object.`,
+        },
+      ],
+      jsonMode: true,
+      preferStrongModel,
+    });
+
+    try {
+      parsedRaw = parseRawSummaryJson(retry.text);
+      parsedText = retry.text;
+      parsedProvider = retry.provider;
+    } catch {
+      throw new AiServiceError('The summary came back malformed. Try again.', {
+        statusCode: 502,
+      });
+    }
   }
 
-  const retry = await callModel({
-    systemPrompt,
-    messages: [
-      ...baseMessages,
-      { role: 'assistant', content: first.text },
-      {
-        role: 'user',
-        content: 'Your last reply was not valid JSON. Reply with only the JSON object.',
-      },
-    ],
-    jsonMode: true,
-  });
+  // Programmatic target-script verification for non-English languages
+  if (
+    params.options.language !== 'English' &&
+    !hasTargetScriptCoverage(parsedRaw, params.options.language)
+  ) {
+    // 1. Retry once with explicit rewrite instruction
+    try {
+      const langRetry = await callModel({
+        systemPrompt,
+        messages: [
+          ...baseMessages,
+          { role: 'assistant', content: parsedText },
+          {
+            role: 'user',
+            content: `${buildLanguageRewriteInstruction(params.options.language)} ${buildLanguagePromptRule(params.options.language)}`,
+          },
+        ],
+        jsonMode: true,
+        preferStrongModel: true,
+      });
+      const retriedRaw = parseRawSummaryJson(langRetry.text);
+      if (hasTargetScriptCoverage(retriedRaw, params.options.language)) {
+        return storeResult({
+          summary: finalizeSummary(retriedRaw, params.sourceText),
+          provider: langRetry.provider,
+        });
+      }
+    } catch {
+      // Proceed to separate translation fallback
+    }
 
-  try {
-    const rawRetry = parseRawSummaryJson(retry.text);
+    // 2. Separate translation call sending only string values
+    const translated = await translateSummaryStringsServer({
+      raw: parsedRaw,
+      language: params.options.language,
+      callModel,
+    });
+    if (translated) {
+      return storeResult({
+        summary: finalizeSummary(translated.raw, params.sourceText),
+        provider: translated.provider,
+      });
+    }
+
+    // 3. Final graceful fallback: keep English summary with clear note
     return storeResult({
-      summary: finalizeSummary(rawRetry, params.sourceText),
-      provider: retry.provider,
-    });
-  } catch {
-    throw new AiServiceError('The summary came back malformed. Try again.', {
-      statusCode: 502,
+      summary: finalizeSummary(
+        {
+          ...parsedRaw,
+          language_fallback_note: formatLanguageFallbackNote(params.options.language),
+        },
+        params.sourceText,
+      ),
+      provider: parsedProvider,
     });
   }
+
+  return storeResult({
+    summary: finalizeSummary(parsedRaw, params.sourceText),
+    provider: parsedProvider,
+  });
 }
 
 export async function askFollowUpServer(params: {
@@ -1596,23 +1842,30 @@ export async function askFollowUpServer(params: {
   language: SummaryLanguage;
   config?: ServerAiConfig;
   geminiCaller?: GeminiCallerFn;
+  groqCaller?: GroqCallerFn;
+  openrouterCaller?: OpenRouterCallerFn;
   nvidiaCaller?: NvidiaCallerFn;
 }): Promise<{ answer: string; provider: ActualProvider }> {
   const callModel = createServerModelCaller({
     config: params.config,
     geminiCaller: params.geminiCaller,
+    groqCaller: params.groqCaller,
+    openrouterCaller: params.openrouterCaller,
     nvidiaCaller: params.nvidiaCaller,
   });
 
+  const missingReply = LOCALIZED_LABELS[params.language].threadDoesNotSay;
+  const followUpLangRule = `Write every human-readable string in your reply in ${params.language}, even if the thread is in English. Keep product, brand and place names as written in the thread. If the pasted thread text does not contain the answer, reply with exactly: "${missingReply}"`;
+
   const systemPrompt = `Answer follow-up questions about an online discussion thread using ONLY what is written in the thread text provided by the user.
 Never invent facts, names, numbers, or external knowledge.
-If the pasted thread text does not contain the answer, reply with exactly: "The thread doesn't say."
-Respond in plain text only (no HTML, no code blocks) in ${params.language}, except keep "The thread doesn't say." exact if the information is missing.`;
+${followUpLangRule}
+Respond in plain text only (no HTML, no code blocks).`;
 
   const messages: ChatMessage[] = [
     {
       role: 'user',
-      content: `Discussion thread text:\n\n${params.sourceText}`,
+      content: `${followUpLangRule}\n\nDiscussion thread text:\n\n${params.sourceText}`,
     },
     {
       role: 'assistant',
@@ -1621,20 +1874,35 @@ Respond in plain text only (no HTML, no code blocks) in ${params.language}, exce
   ];
 
   for (const turn of params.history.slice(-20)) {
-    messages.push({ role: 'user', content: turn.question });
+    messages.push({
+      role: 'user',
+      content: `${followUpLangRule}\n\nQuestion: ${turn.question}`,
+    });
     messages.push({ role: 'assistant', content: turn.answer });
   }
 
-  messages.push({ role: 'user', content: params.question });
+  messages.push({
+    role: 'user',
+    content: `${followUpLangRule}\n\nQuestion: ${params.question}`,
+  });
 
   const result = await callModel({
     systemPrompt,
     messages,
     jsonMode: false,
+    preferStrongModel: params.language !== 'English',
   });
 
+  let answer = result.text.trim();
+  if (
+    params.language !== 'English' &&
+    /^the thread doesn['’]?t say\.?$/i.test(answer)
+  ) {
+    answer = missingReply;
+  }
+
   return {
-    answer: result.text.trim(),
+    answer,
     provider: result.provider,
   };
 }

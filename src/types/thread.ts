@@ -61,6 +61,7 @@ export interface RawThreadSummary {
   action_items?: string[];
   highlighted_words?: string[];
   comparisons?: ComparisonRow[];
+  language_fallback_note?: string;
 }
 
 export interface ThreadSummary {
@@ -81,6 +82,7 @@ export interface ThreadSummary {
   highlighted_words: string[];
   comparisons: ComparisonRow[];
   estimated_comments: number;
+  language_fallback_note?: string;
 }
 
 export interface SummaryOptions {

@@ -37,6 +37,7 @@ import {
   FAST_BACKUP_NVIDIA_MODEL,
   fetchTavilySearch,
   hasAnySearchProvider,
+  LAST_RESORT_GROQ_MODEL,
   readServerAiConfig,
   SEARCH_MONTHLY_LIMIT_MESSAGE,
   SEARCH_NO_RESULTS_MESSAGE,
@@ -45,6 +46,7 @@ import {
   webSearchServer,
   type ServerAiConfig,
 } from '../server/aiService.ts';
+import { LOCALIZED_LABELS } from '../src/utils/i18n.ts';
 import { createApp } from '../server.ts';
 
 const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
@@ -194,6 +196,25 @@ test('Reddit JSON URL builder and comment flattening format post and nested comm
   assert.match(flattened, /^  - \(12 pts\) Seconding this\./m);
   assert.match(flattened, /^    - \(5 pts\) Third level\./m);
   assert.match(flattened, /^      - \(2 pts\) Fourth level still indented max 3\./m);
+
+  const authoredFlattened = extractRedditThreadText([
+    redditPayload[0],
+    {
+      data: {
+        children: [
+          {
+            kind: 't1',
+            data: {
+              author: 'ergo_fan',
+              score: 99,
+              body: 'Solid lumbar support.',
+            },
+          },
+        ],
+      },
+    },
+  ]);
+  assert.match(authoredFlattened, /^- \(99 pts\) u\/ergo_fan: Solid lumbar support\./m);
 
   let seenUserAgent = '';
   const mockRedditFetch: typeof fetch = async (_u, init) => {
@@ -1567,6 +1588,215 @@ test('createNvidiaCaller caches timed-out slow models in cooldown so follow-up s
   ]);
   clearNvidiaModelCooldowns();
 });
+
+test('summarizeThreadServer enforces non-English script check with rewrite retry, separate translation fallback, and English fallback note while preserving quotes/mentions', async () => {
+  const sourceText =
+    'Users love ThinkPad T14 keyboard quality. "ThinkPad T14 lasts all day on battery" said one reviewer. Also ThinkPad T14 stays cool.';
+  const englishJson = JSON.stringify({
+    title: 'Laptop Choice Thread',
+    tldr: 'ThinkPad T14 is strongly preferred for keyboard quality and battery.',
+    thread_type: 'recommendations',
+    agreement_level: 82,
+    agreement: ['ThinkPad T14 has a durable keyboard and solid battery life'],
+    disagreements: [{ topic: 'Display', sides: ['FHD is fine', 'OLED drains faster'] }],
+    best_answer: { summary: 'Buy ThinkPad T14.', why: 'Reliable thermal headroom.' },
+    mentioned_items: [{ name: 'ThinkPad T14', sentiment: 'positive', note: 'Great battery' }],
+    key_quotes: ['ThinkPad T14 lasts all day on battery'],
+    caveats: ['Check RAM specs'],
+  });
+  const kannadaJson = JSON.stringify({
+    title: 'ಲ್ಯಾಪ್‌ಟಾಪ್ ಆಯ್ಕೆ ಚರ್ಚೆ',
+    tldr: 'ThinkPad T14 ಕೀಬೋರ್ಡ್ ಗುಣಮಟ್ಟ ಮತ್ತು ಬ್ಯಾಟರಿಗಾಗಿ ಹೆಚ್ಚು ಮೆಚ್ಚುಗೆ ಪಡೆದಿದೆ.',
+    thread_type: 'recommendations',
+    agreement_level: 82,
+    agreement: ['ThinkPad T14 ಬಾಳಿಕೆ ಬರುವ ಕೀಬೋರ್ಡ್ ಮತ್ತು ಉತ್ತಮ ಬ್ಯಾಟರಿ ಹೊಂದಿದೆ'],
+    disagreements: [{ topic: 'ಪರದೆ', sides: ['FHD ಸಾಕು', 'OLED ಹೆಚ್ಚು ಬ್ಯಾಟರಿ ಬಳಸುತ್ತದೆ'] }],
+    best_answer: { summary: 'ThinkPad T14 ಖರೀದಿಸಿ.', why: 'ಉತ್ತಮ ತಂಪಾಗಿಸುವಿಕೆ.' },
+    mentioned_items: [{ name: 'ThinkPad T14', sentiment: 'positive', note: 'ಉತ್ತಮ ಬ್ಯಾಟರಿ' }],
+    key_quotes: ['ThinkPad T14 lasts all day on battery'],
+    caveats: ['RAM ವಿವರ ಪರಿಶೀಲಿಸಿ'],
+  });
+
+  // 1) English response triggers rewrite retry -> succeeds in Kannada script
+  const calls1: Array<{ systemPrompt: string; userMessages: string[] }> = [];
+  const resRetrySuccess = await summarizeThreadServer({
+    sourceText,
+    options: { length: 'Normal', language: 'Kannada', focus: '' },
+    config: {
+      geminiApiKey: 'g',
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      nvidiaApiKey: '',
+      nvidiaBaseUrl: DEFAULT_NVIDIA_MODEL,
+      nvidiaModel: DEFAULT_NVIDIA_MODEL,
+    },
+    geminiCaller: async (p) => {
+      calls1.push({
+        systemPrompt: p.systemPrompt,
+        userMessages: p.messages.filter((m) => m.role === 'user').map((m) => m.content),
+      });
+      return calls1.length === 1 ? englishJson : kannadaJson;
+    },
+  });
+
+  assert.equal(calls1.length, 2);
+  assert.ok(calls1[0].systemPrompt.includes('Write every human-readable string in the JSON in Kannada'));
+  assert.ok(calls1[0].userMessages[0].startsWith('Write every human-readable string in the JSON in Kannada'));
+  assert.ok(calls1[1].userMessages[1].includes('Your last reply was not in Kannada. Rewrite ALL strings in Kannada using its own script.'));
+  assert.equal(resRetrySuccess.summary.mentioned_items[0].name, 'ThinkPad T14');
+  assert.equal(resRetrySuccess.summary.mentioned_items[0].count, 3);
+  assert.deepEqual(resRetrySuccess.summary.key_quotes, ['ThinkPad T14 lasts all day on battery']);
+  assert.equal(resRetrySuccess.summary.language_fallback_note, undefined);
+
+  // 2) Both initial & rewrite retry stay English -> invokes separate translation call keeping quotes & names untranslated
+  let callCount2 = 0;
+  const resTranslationSuccess = await summarizeThreadServer({
+    sourceText,
+    options: { length: 'Normal', language: 'Hindi', focus: '' },
+    config: {
+      geminiApiKey: 'g',
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      nvidiaApiKey: '',
+      nvidiaBaseUrl: DEFAULT_NVIDIA_MODEL,
+      nvidiaModel: DEFAULT_NVIDIA_MODEL,
+    },
+    geminiCaller: async () => {
+      callCount2 += 1;
+      if (callCount2 <= 2) return englishJson;
+      return JSON.stringify({
+        title: 'लैपटॉप चयन चर्चा',
+        tldr: 'ThinkPad T14 को उसके कीबोर्ड और बैटरी के लिए पसंद किया जाता है।',
+        agreement: ['ThinkPad T14 में मजबूत कीबोर्ड और अच्छी बैटरी लाइफ है'],
+        disagreements: [{ topic: 'डिस्प्ले', sides: ['FHD ठीक है', 'OLED जल्दी बैटरी खत्म करता है'] }],
+        best_answer: { summary: 'ThinkPad T14 खरीदें।', why: 'बेहतर थर्मल प्रदर्शन।' },
+        mentioned_notes: ['शानदार बैटरी'],
+        caveats: ['RAM जांचें'],
+        action_items: [],
+        comparisons: [],
+      });
+    },
+  });
+
+  assert.equal(callCount2, 3);
+  assert.ok(resTranslationSuccess.summary.tldr.includes('पसंद किया जाता'));
+  assert.equal(resTranslationSuccess.summary.mentioned_items[0].name, 'ThinkPad T14');
+  assert.equal(resTranslationSuccess.summary.mentioned_items[0].count, 3);
+  assert.deepEqual(resTranslationSuccess.summary.key_quotes, ['ThinkPad T14 lasts all day on battery']);
+  assert.equal(resTranslationSuccess.summary.language_fallback_note, undefined);
+
+  // 3) Rewrite and translation both fail to produce target script -> returns English + language_fallback_note
+  const resFallback = await summarizeThreadServer({
+    sourceText,
+    options: { length: 'Normal', language: 'Tamil', focus: '' },
+    config: {
+      geminiApiKey: 'g',
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      nvidiaApiKey: '',
+      nvidiaBaseUrl: DEFAULT_NVIDIA_MODEL,
+      nvidiaModel: DEFAULT_NVIDIA_MODEL,
+    },
+    geminiCaller: async () => englishJson,
+  });
+  assert.equal(resFallback.summary.title, 'Laptop Choice Thread');
+  assert.equal(
+    resFallback.summary.language_fallback_note,
+    "Couldn't write this in Tamil. Showing English.",
+  );
+});
+
+test('non-English preferStrongModel prioritizes OpenRouter before Groq, puts Groq 120b first and llama-3.1-8b-instant last resort, and localizes Q&A', async () => {
+  const providerOrder: string[] = [];
+  const cfg: ServerAiConfig = {
+    geminiApiKey: 'gem',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    openrouterApiKey: 'or',
+    openrouterModel: DEFAULT_OPENROUTER_MODEL,
+    openrouterBaseUrl: DEFAULT_OPENROUTER_BASE_URL,
+    groqApiKey: 'gsk',
+    groqModel: DEFAULT_GROQ_MODEL,
+    groqBaseUrl: DEFAULT_GROQ_BASE_URL,
+    nvidiaApiKey: 'nv',
+    nvidiaBaseUrl: DEFAULT_NVIDIA_MODEL,
+    nvidiaModel: DEFAULT_NVIDIA_MODEL,
+  };
+
+  const caller = createServerModelCaller({
+    config: cfg,
+    geminiCaller: async () => {
+      providerOrder.push('Gemini');
+      throw new AiServiceError('429', { statusCode: 429, isFallbackEligible: true, isRateLimit: true });
+    },
+    openrouterCaller: async () => {
+      providerOrder.push('OpenRouter');
+      return '{"ok":"or"}';
+    },
+    groqCaller: async () => {
+      providerOrder.push('Groq');
+      return '{"ok":"groq"}';
+    },
+  });
+
+  const nonEnglishRes = await caller({
+    systemPrompt: 'sys',
+    messages: [{ role: 'user', content: 'hi' }],
+    jsonMode: true,
+    preferStrongModel: true,
+  });
+  assert.equal(nonEnglishRes.provider, 'OpenRouter');
+  assert.deepEqual(providerOrder, ['Gemini', 'OpenRouter']);
+
+  // Verify Groq puts BACKUP_GROQ_MODEL (120b) first and LAST_RESORT_GROQ_MODEL (llama-3.1-8b-instant) last when preferStrongModel is true
+  const groqModels: string[] = [];
+  const groqCaller = createGroqCaller(async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+    groqModels.push(body.model);
+    if (body.model !== LAST_RESORT_GROQ_MODEL) {
+      return new Response('rate limit', { status: 429 });
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: '{"ok":"last-resort"}' } }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  });
+
+  const groqOut = await groqCaller(
+    {
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'hi' }],
+      jsonMode: true,
+      preferStrongModel: true,
+    },
+    cfg,
+  );
+  assert.equal(groqOut, '{"ok":"last-resort"}');
+  assert.deepEqual(groqModels, [
+    BACKUP_GROQ_MODEL,
+    DEFAULT_GROQ_MODEL,
+    LAST_RESORT_GROQ_MODEL,
+  ]);
+
+  // Verify askFollowUpServer includes language rule at start of user messages & translates "The thread doesn't say."
+  const capturedFollowUp: Array<{ sys: string; users: string[] }> = [];
+  const qaRes = await askFollowUpServer({
+    sourceText: 'The MacBook Air M2 runs silent.',
+    question: 'How long is the warranty?',
+    history: [],
+    language: 'Telugu',
+    config: { ...cfg, openrouterApiKey: '', groqApiKey: '', nvidiaApiKey: '' },
+    geminiCaller: async (p) => {
+      capturedFollowUp.push({
+        sys: p.systemPrompt,
+        users: p.messages.filter((m) => m.role === 'user').map((m) => m.content),
+      });
+      return "The thread doesn't say.";
+    },
+  });
+
+  assert.ok(capturedFollowUp[0].sys.includes('in Telugu'));
+  assert.ok(capturedFollowUp[0].users[0].startsWith('Write every human-readable string in your reply in Telugu'));
+  assert.ok(capturedFollowUp[0].users[1].startsWith('Write every human-readable string in your reply in Telugu'));
+  assert.equal(qaRes.answer, LOCALIZED_LABELS.Telugu.threadDoesNotSay);
+});
+
 
 
 

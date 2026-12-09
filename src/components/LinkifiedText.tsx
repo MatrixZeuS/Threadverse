@@ -19,7 +19,7 @@ function renderHighlighted(chunk: string, terms: string[], keyPrefix: string) {
         seg.highlighted ? (
           <mark
             key={`${keyPrefix}-h-${idx}`}
-            className="rounded px-0.5 bg-[#F5B942]/45 dark:bg-[#F5B942]/28 text-[#0F1419] dark:text-[#EFF3F6] font-semibold"
+            className="rounded-[4px] px-1 py-0.5 bg-[#FEF08A] dark:bg-[#F5B13D]/32 text-[#111827] dark:text-[#FEF08A] ring-1 ring-[#EAB308]/45 dark:ring-[#F5B13D]/45 font-medium"
           >
             {seg.text}
           </mark>

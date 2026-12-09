@@ -5,11 +5,13 @@ import {
   useState,
   type CSSProperties,
   type FormEvent,
+  type ReactNode,
 } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
+  ArrowUp,
   ArrowUpDown,
-  Award,
   Bookmark,
   BookmarkCheck,
   Check,
@@ -24,16 +26,17 @@ import {
   FileJson,
   FileSearch,
   FileText,
+  Globe,
   Highlighter,
   Image as ImageIcon,
   Link2,
   Maximize2,
+  MessageSquare,
   NotebookPen,
   Printer,
   Quote,
   Scale,
   Search,
-  Send,
   Share2,
   SlidersHorizontal,
   Square,
@@ -47,6 +50,7 @@ import type {
   BookmarkItem,
   FollowUpTurn,
   Sentiment,
+  SummaryLanguage,
   ThreadImage,
   ThreadSummary,
 } from '../types/thread';
@@ -54,8 +58,10 @@ import type { PrefetchResponse, SummarizeStage } from '../utils/apiClient';
 import {
   buildDistinctMentionColors,
   formatMentionCount,
-  getSentimentStyles,
+  inferVisualThreadCategory,
+  VISUAL_CATEGORY_META,
 } from '../utils/categoryTheme';
+import { getLanguageBcp47, getLocalizedLabels } from '../utils/i18n';
 import {
   buildGoogleSearchUrl,
   extractHttpUrlsFromText,
@@ -66,6 +72,7 @@ import {
   buildSuggestedQuestions,
   estimateReadingTimeSaved,
   extractMatchingSnippets,
+  findCommentAttribution,
   formatRelativeTime,
   formatSummaryJson,
   formatSummaryMarkdown,
@@ -74,10 +81,20 @@ import {
   sortCommentsByTopScore,
 } from '../utils/threadParser';
 import { LinkifiedText } from './LinkifiedText';
+import {
+  AgreementMeterTile,
+  BestAnswerGradientCard,
+  MentionedInThreadTile,
+  SentimentBadge,
+  ThreadStatsDotTile,
+  usePrefersReducedMotion,
+  type AgreementBarItem,
+} from './ThreadVisualPrimitives';
 
 interface SummaryFeedProps {
   summary: ThreadSummary | null;
   provider: ActualProvider | null;
+  resultLanguage?: SummaryLanguage;
   sourceText: string;
   sourceUrl?: string | null;
   sourceLabel?: string | null;
@@ -92,6 +109,7 @@ interface SummaryFeedProps {
   onSearchWeb?: (query: string) => void;
   onGoToSearch?: () => void;
   isLoading?: boolean;
+  isRestoredFromHistory?: boolean;
   summarizeStage?: SummarizeStage | null;
   streamedSource?: PrefetchResponse | null;
   selectedMention: string | null;
@@ -105,20 +123,15 @@ interface SummaryFeedProps {
   onLoadSample?: () => void;
 }
 
-function SentimentDotLabel({ sentiment }: { sentiment: Sentiment }) {
-  const style = getSentimentStyles(sentiment);
-  return (
-    <span
-      className={`inline-flex items-center gap-1.5 text-[13px] font-medium whitespace-nowrap ${style.textClass}`}
-    >
-      <span
-        aria-hidden="true"
-        className={`w-2 h-2 rounded-full shrink-0 ${style.dotClass}`}
-      />
-      <span>{style.titleLabel}</span>
-    </span>
-  );
-}
+type ExpandableTileId =
+  | 'best_answer'
+  | 'agreement'
+  | 'disagreements'
+  | 'comparison'
+  | 'mentioned'
+  | 'quotes'
+  | 'caveats'
+  | 'stats';
 
 function HoverGoogleSearchButton({
   query,
@@ -135,7 +148,7 @@ function HoverGoogleSearchButton({
       rel="noopener noreferrer"
       title="Search Google"
       aria-label={`Search Google for ${label}`}
-      className="inline-flex items-center justify-center w-7 h-7 rounded-md text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#4646D8] dark:hover:text-[#9696FF] hover:bg-[#5B5BF0]/10 dark:hover:bg-[#5B5BF0]/18 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 transition-[opacity,color,background-color] duration-150 shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5B5BF0]"
+      className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-[#4B5563] dark:text-[#8A8F98] hover:text-[#4646D8] dark:hover:text-[#9696FF] hover:bg-[#5B5BF0]/10 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 transition-[opacity,color,background-color] duration-150 shrink-0"
     >
       <Search className="w-3.5 h-3.5" aria-hidden="true" />
     </a>
@@ -158,7 +171,7 @@ function DomainLinkChip({
       target="_blank"
       rel="noopener noreferrer"
       title={href}
-      className="inline-flex items-center gap-1.5 max-w-full min-h-[32px] px-3 py-1 rounded-full border border-[#D4DBE2] dark:border-[#2C3642] bg-[#F7F8FA] dark:bg-[#0D1116] font-sans text-[13px] font-medium text-[#0F1419] dark:text-[#EFF3F6] hover:border-[#5B5BF0]/60 hover:text-[#4646D8] dark:hover:text-[#9696FF] transition-colors duration-150"
+      className="inline-flex items-center gap-1.5 max-w-full min-h-[30px] px-3 py-1 rounded-full border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#141416] font-sans text-[12.5px] font-medium text-[#0F1419] dark:text-[#F2F2F3] hover:border-[#5B5BF0]/60 hover:text-[#4646D8] dark:hover:text-[#9696FF] transition-colors duration-150"
     >
       <Link2
         className="w-3.5 h-3.5 text-[#5B5BF0] dark:text-[#9696FF] shrink-0"
@@ -166,7 +179,7 @@ function DomainLinkChip({
       />
       <span className="break-words">{domain}</span>
       {isDiscussion && (
-        <span className="text-[#4B5563] dark:text-[#9BA6B2] font-normal">
+        <span className="text-[#6B7280] dark:text-[#8A8F98] font-normal">
           · thread
         </span>
       )}
@@ -174,17 +187,77 @@ function DomainLinkChip({
   );
 }
 
-function staggerStyle(index: number): CSSProperties {
-  return { '--stagger-idx': index } as CSSProperties;
+function ExpandTileButton({
+  title,
+  onClick,
+  toneClass = 'text-[#6B7280] dark:text-[#8A8F98] hover:text-[#0F1419] dark:hover:text-[#F2F2F3] hover:bg-black/5 dark:hover:bg-white/[0.08]',
+}: {
+  title: string;
+  onClick: () => void;
+  toneClass?: string;
+}) {
+  return (
+    <button
+      data-no-print="true"
+      type="button"
+      onClick={onClick}
+      aria-label={`Expand ${title}`}
+      title={`Expand ${title}`}
+      className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition-colors duration-150 ${toneClass}`}
+    >
+      <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+    </button>
+  );
+}
+
+function ShowMoreButton({
+  expanded,
+  hiddenCount,
+  onToggle,
+}: {
+  expanded: boolean;
+  hiddenCount: number;
+  onToggle: () => void;
+}) {
+  if (hiddenCount <= 0) return null;
+  return (
+    <button
+      data-no-print="true"
+      type="button"
+      onClick={onToggle}
+      aria-expanded={expanded}
+      className="mt-3 min-h-[32px] px-3.5 rounded-full border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F] text-[13px] font-medium text-[#374151] dark:text-[#C9CED6] hover:text-[#0F1419] dark:hover:text-[#F2F2F3] active:scale-[0.98] inline-flex items-center gap-1.5 transition-[color,transform] duration-150 self-start"
+    >
+      <span>{expanded ? 'Show less' : `Show more (${hiddenCount})`}</span>
+    </button>
+  );
+}
+
+// Uneven stagger rhythm (0, 60, 140, 210, 300, 380, 480ms) skipped when restored from history
+const UNEVEN_STAGGER_MS = [0, 60, 140, 210, 300, 380, 480, 560];
+
+function buildAgreementBars(summary: ThreadSummary): AgreementBarItem[] {
+  const base = Math.max(20, Math.min(95, summary.agreement_level || 65));
+  const tones: Array<'green' | 'blue' | 'pink'> = ['green', 'blue', 'pink'];
+  return summary.agreement.slice(0, 3).map((text, idx) => {
+    const clean = text.replace(/\s+/g, ' ').trim();
+    const label = clean.length > 34 ? `${clean.slice(0, 32).trim()}…` : clean;
+    const pct = Math.max(32, Math.min(96, base + (idx === 0 ? 6 : idx === 1 ? -2 : -15)));
+    return {
+      label,
+      pct,
+      tone: tones[idx % tones.length],
+    };
+  });
 }
 
 export function SummaryFeed({
   summary,
   provider,
+  resultLanguage = 'English',
   sourceText,
   sourceUrl,
   sourceLabel,
-  sourceChars,
   images = [],
   checkedActions = [],
   notes = '',
@@ -195,6 +268,7 @@ export function SummaryFeed({
   onSearchWeb,
   onGoToSearch,
   isLoading = false,
+  isRestoredFromHistory = false,
   summarizeStage,
   streamedSource,
   selectedMention,
@@ -207,6 +281,7 @@ export function SummaryFeed({
   onClearFollowUps,
   onLoadSample,
 }: SummaryFeedProps) {
+  const reducedMotion = usePrefersReducedMotion();
   const [copiedAction, setCopiedAction] = useState<'copy' | 'share' | null>(null);
   const [questionInput, setQuestionInput] = useState('');
   const [isExcerptsOpen, setIsExcerptsOpen] = useState(false);
@@ -215,15 +290,20 @@ export function SummaryFeed({
   const [excerptQuery, setExcerptQuery] = useState('');
   const [activeHighlightWord, setActiveHighlightWord] = useState<string | null>(null);
   const [customHighlightInput, setCustomHighlightInput] = useState('');
-  const [highlightAll, setHighlightAll] = useState(false);
+  const [highlightAll, setHighlightAll] = useState(true);
+  const [commentSortMode, setCommentSortMode] = useState<'top' | 'order'>('top');
   const [compactView, setCompactView] = useState(false);
   const [sentimentFilter, setSentimentFilter] = useState<'all' | Sentiment>('all');
   const [mentionSort, setMentionSort] = useState<'mentions' | 'name'>('mentions');
   const [failedImageUrls, setFailedImageUrls] = useState<string[]>([]);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [isSpeaking, setIsSpeaking] = useState(false);
-  const [activeSectionId, setActiveSectionId] = useState<string>('');
+  const [expandedTile, setExpandedTile] = useState<ExpandableTileId | null>(null);
+  const [showAllMap, setShowAllMap] = useState<Record<string, boolean>>({});
   const excerptsSectionRef = useRef<HTMLDivElement | null>(null);
+
+  const labels = useMemo(() => getLocalizedLabels(resultLanguage), [resultLanguage]);
+  const bcp47Lang = useMemo(() => getLanguageBcp47(resultLanguage), [resultLanguage]);
 
   const supportsSpeech =
     typeof window !== 'undefined' &&
@@ -253,22 +333,24 @@ export function SummaryFeed({
   useEffect(() => {
     setActiveHighlightWord(null);
     setCustomHighlightInput('');
-    setHighlightAll(false);
+    setHighlightAll(true);
+    setCommentSortMode('top');
     setSentimentFilter('all');
     setMentionSort('mentions');
     setExcerptsTab('search');
     setFailedImageUrls([]);
     setLightboxIndex(null);
+    setExpandedTile(null);
+    setShowAllMap({});
     setIsNotesOpen(Boolean(notes && notes.trim().length > 0));
     if (supportsSpeech) {
       try {
         window.speechSynthesis.cancel();
       } catch {
-        // Ignore speech synthesis cancel errors
+        // Ignore cleanup errors
       }
       setIsSpeaking(false);
     }
-    // Only reset per summary change
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [summary]);
 
@@ -284,6 +366,17 @@ export function SummaryFeed({
     };
   }, [supportsSpeech]);
 
+  useEffect(() => {
+    if (!expandedTile) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setExpandedTile(null);
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [expandedTile]);
+
   const visibleImages = images.filter((img) => !failedImageUrls.includes(img.url));
   const safeOriginalUrl = safeHttpUrl(sourceUrl);
   const extractedLinks = useMemo(
@@ -291,78 +384,6 @@ export function SummaryFeed({
     [sourceText, safeOriginalUrl],
   );
   const bookmarkedUrls = useMemo(() => new Set(bookmarks.map((b) => b.url)), [bookmarks]);
-
-  const jumpBarAnchors = useMemo(() => {
-    if (!summary) return [];
-    const hasComparisons =
-      (summary.comparisons?.length ?? 0) > 0 || summary.mentioned_items.length >= 2;
-    return [
-      summary.best_answer ? { id: 'section-best-answer', label: 'Answer' } : null,
-      summary.agreement.length > 0 ? { id: 'section-agreement', label: 'Agree' } : null,
-      summary.disagreements.length > 0 ? { id: 'section-disagreements', label: 'Disagree' } : null,
-      hasComparisons ? { id: 'section-comparison', label: 'Compare' } : null,
-      summary.key_quotes.length > 0 ? { id: 'section-quotes', label: 'Quotes' } : null,
-      summary.caveats.length > 0 ? { id: 'section-caveats', label: 'Caveats' } : null,
-    ].filter((x): x is { id: string; label: string } => x !== null);
-  }, [summary]);
-
-  // Scroll-spy for the slim sticky section jump bar
-  useEffect(() => {
-    if (jumpBarAnchors.length === 0) {
-      setActiveSectionId('');
-      return;
-    }
-    setActiveSectionId(jumpBarAnchors[0].id);
-
-    if (typeof window === 'undefined' || typeof IntersectionObserver === 'undefined') {
-      return;
-    }
-
-    const elements = jumpBarAnchors
-      .map((a) => document.getElementById(a.id))
-      .filter((el): el is HTMLElement => el !== null);
-
-    if (elements.length === 0) return;
-
-    const visibleRatios = new Map<string, number>();
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          visibleRatios.set(entry.target.id, entry.isIntersecting ? entry.intersectionRatio : 0);
-        }
-        // Pick first visible section near top of reading viewport
-        let chosen = '';
-        let bestScore = -1;
-        for (const anchor of jumpBarAnchors) {
-          const el = document.getElementById(anchor.id);
-          if (!el) continue;
-          const ratio = visibleRatios.get(anchor.id) ?? 0;
-          if (ratio > 0) {
-            const topDist = Math.abs(el.getBoundingClientRect().top - 128);
-            const score = ratio * 100 - topDist * 0.15;
-            if (score > bestScore) {
-              bestScore = score;
-              chosen = anchor.id;
-            }
-          }
-        }
-        if (chosen) {
-          setActiveSectionId(chosen);
-        }
-      },
-      {
-        rootMargin: '-108px 0px -52% 0px',
-        threshold: [0, 0.15, 0.4, 0.75, 1],
-      },
-    );
-
-    for (const el of elements) {
-      observer.observe(el);
-    }
-
-    return () => observer.disconnect();
-  }, [jumpBarAnchors]);
 
   const mentionColorMap = useMemo(
     () =>
@@ -405,9 +426,10 @@ export function SummaryFeed({
       const parts = [
         summary.title,
         summary.tldr,
-        summary.best_answer ? `Best answer: ${summary.best_answer.summary}` : '',
+        summary.best_answer ? `${labels.bestAnswer}: ${summary.best_answer.summary}` : '',
       ].filter(Boolean);
       const utterance = new SpeechSynthesisUtterance(parts.join('. '));
+      utterance.lang = bcp47Lang;
       utterance.rate = 1;
       utterance.onend = () => setIsSpeaking(false);
       utterance.onerror = () => setIsSpeaking(false);
@@ -514,38 +536,32 @@ export function SummaryFeed({
     }
   };
 
-  const scrollToSection = (id: string) => {
-    setActiveSectionId(id);
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const toggleShowAll = (key: string) => {
+    setShowAllMap((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  // Immediate skeleton placeholder state while loading (no spinner)
+  // Loading skeleton matching exact 2-column center + 316px right rail, crossfading in 200ms
   if (isLoading) {
     const previewImages = streamedSource?.images ?? [];
     return (
-      <div
-        aria-live="polite"
-        aria-busy="true"
-        className="space-y-4"
-      >
-        {/* Slim sticky jump bar skeleton */}
-        <div className="rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF] dark:bg-[#14191F] px-4 py-2.5 flex items-center gap-4">
-          <div className="skeleton-pulse h-3.5 w-14 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-          <div className="skeleton-pulse h-3.5 w-12 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-          <div className="skeleton-pulse h-3.5 w-16 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-          <div className="skeleton-pulse h-3.5 w-16 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-          <div className="skeleton-pulse h-3.5 w-14 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-        </div>
-
-        <div className="rounded-2xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF] dark:bg-[#14191F] p-5 sm:p-7 space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[13px] font-medium text-[#4B5563] dark:text-[#9BA6B2]">
+      <AnimatePresence mode="wait">
+        <motion.div
+          key="summary-skeleton"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+          lang={bcp47Lang}
+          aria-live="polite"
+          aria-busy="true"
+          className="space-y-5"
+        >
+          <div className="rounded-[20px] border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 text-[14px] font-medium">
             <span className="text-[#4646D8] dark:text-[#9696FF] font-semibold">
-              {summarizeStage === 'fetching'
-                ? 'Fetching post and comments…'
-                : 'Analyzing discussion & building summary…'}
+              {summarizeStage === 'fetching' ? labels.fetching : labels.summarizing}
             </span>
             {streamedSource && (
-              <span className="font-mono tabular-nums text-[13px]">
+              <span className="font-mono tabular-nums text-[13px] text-[#4B5563] dark:text-[#8A8F98]">
                 {streamedSource.source_label} · ~{streamedSource.estimated_comments} comments ·{' '}
                 {streamedSource.char_count.toLocaleString('en-US')} chars
               </span>
@@ -553,14 +569,14 @@ export function SummaryFeed({
           </div>
 
           {previewImages.length > 0 && (
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               {previewImages.slice(0, 3).map((img) => {
                 const safeImg = safeHttpUrl(img.url);
                 if (!safeImg) return null;
                 return (
                   <div
                     key={img.url}
-                    className="overflow-hidden rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#F7F8FA] dark:bg-[#0D1116] aspect-video"
+                    className="overflow-hidden rounded-[20px] border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] aspect-video"
                   >
                     <img
                       src={safeImg}
@@ -574,40 +590,41 @@ export function SummaryFeed({
             </div>
           )}
 
-          {/* Header skeleton */}
-          <div className="space-y-3">
-            <div className="skeleton-pulse h-4 w-48 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="skeleton-pulse h-8 w-4/5 rounded-lg bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="skeleton-pulse h-4 w-full rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="skeleton-pulse h-4 w-5/6 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,7fr)_minmax(240px,3fr)] gap-7 items-start">
+            <div className="space-y-5">
+              <div className="space-y-3">
+                <div className="skeleton-pulse h-4 w-52 rounded-full bg-[#E5E9EF] dark:bg-[#25252B]" />
+                <div className="skeleton-pulse h-9 w-4/5 rounded-xl bg-[#E5E9EF] dark:bg-[#25252B]" />
+                <div className="skeleton-pulse h-4 w-full rounded bg-[#E5E9EF] dark:bg-[#25252B]" />
+                <div className="skeleton-pulse h-4 w-5/6 rounded bg-[#E5E9EF] dark:bg-[#25252B]" />
+              </div>
+              <div className="rounded-3xl p-6 bg-[#2A1811] border border-white/[0.08] space-y-3">
+                <div className="skeleton-pulse h-6 w-28 rounded-full bg-white/15" />
+                <div className="skeleton-pulse h-8 w-4/5 rounded-lg bg-white/15" />
+                <div className="skeleton-pulse h-4 w-2/3 rounded bg-white/10" />
+              </div>
+              <div className="pt-4 border-t border-[#E2E6EC] dark:border-white/[0.06] space-y-3">
+                <div className="skeleton-pulse h-5 w-44 rounded bg-[#E5E9EF] dark:bg-[#25252B]" />
+                <div className="skeleton-pulse h-4 w-full rounded bg-[#E5E9EF] dark:bg-[#25252B]" />
+                <div className="skeleton-pulse h-4 w-5/6 rounded bg-[#E5E9EF] dark:bg-[#25252B]" />
+              </div>
+            </div>
 
-          {/* Best answer hero skeleton */}
-          <div className="rounded-xl border-l-[4px] border-l-[#FF4500]/60 bg-[#FF4500]/[0.04] dark:bg-[#FF4500]/[0.06] p-5 space-y-3">
-            <div className="skeleton-pulse h-5 w-36 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="skeleton-pulse h-6 w-full rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="skeleton-pulse h-6 w-3/4 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="skeleton-pulse h-4 w-5/6 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-          </div>
-
-          {/* Agree section skeleton */}
-          <div className="rounded-xl border-l-[3px] border-l-[#16A34A]/60 bg-[#16A34A]/[0.04] dark:bg-[#16A34A]/[0.055] p-5 space-y-2.5">
-            <div className="skeleton-pulse h-5 w-48 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="skeleton-pulse h-4 w-11/12 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="skeleton-pulse h-4 w-4/5 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="skeleton-pulse h-4 w-10/12 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-          </div>
-
-          {/* Disagree dual-card skeleton */}
-          <div className="rounded-xl border-l-[3px] border-l-[#D97706]/60 bg-[#D97706]/[0.04] dark:bg-[#D97706]/[0.055] p-5 space-y-3">
-            <div className="skeleton-pulse h-5 w-44 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="skeleton-pulse h-20 rounded-xl bg-[#2563EB]/[0.08]" />
-              <div className="skeleton-pulse h-20 rounded-xl bg-[#EA580C]/[0.08]" />
+            <div className="space-y-5">
+              <div className="rounded-[24px] border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] p-5 space-y-4">
+                <div className="skeleton-pulse h-5 w-28 rounded bg-[#E5E9EF] dark:bg-[#25252B]" />
+                <div className="skeleton-pulse h-12 w-24 rounded-lg bg-[#E5E9EF] dark:bg-[#25252B]" />
+                <div className="skeleton-pulse h-3 w-full rounded-full bg-[#E5E9EF] dark:bg-[#25252B]" />
+              </div>
+              <div className="rounded-[24px] border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] p-5 space-y-3">
+                <div className="skeleton-pulse h-5 w-36 rounded bg-[#E5E9EF] dark:bg-[#25252B]" />
+                <div className="skeleton-pulse h-10 w-full rounded-xl bg-[#E5E9EF] dark:bg-[#25252B]" />
+                <div className="skeleton-pulse h-10 w-full rounded-xl bg-[#E5E9EF] dark:bg-[#25252B]" />
+              </div>
             </div>
           </div>
-        </div>
-      </div>
+        </motion.div>
+      </AnimatePresence>
     );
   }
 
@@ -615,60 +632,60 @@ export function SummaryFeed({
     return (
       <div
         aria-live="polite"
-        className="rounded-2xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF] dark:bg-[#14191F] p-6 sm:p-8"
+        className="rounded-[24px] border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] p-6 sm:p-8"
       >
-        <div className="max-w-[640px] mx-auto text-center">
-          <h2 className="font-display text-[22px] sm:text-[26px] font-bold tracking-tight text-[#0F1419] dark:text-[#EFF3F6] text-balance">
+        <div className="max-w-[600px]">
+          <h2 className="font-display text-[22px] sm:text-[26px] font-semibold tracking-[-0.02em] text-[#0F1419] dark:text-[#F2F2F3] text-balance">
             Turn 300 comments into a clear, verifiable answer
           </h2>
-          <p className="mt-2 text-[15px] leading-relaxed text-[#4B5563] dark:text-[#9BA6B2]">
+          <p className="mt-2 text-[15px] leading-relaxed text-[#4B5563] dark:text-[#8A8F98]">
             Paste a long discussion or drop a link above to extract consensus, disagreements, clickable sources, and grounded quotes.
           </p>
         </div>
 
-        <div className="mt-6 grid grid-cols-1 sm:grid-cols-3 gap-5 border-t border-[#DCE2E7] dark:border-[#242C34] pt-6">
+        <div className="mt-6 grid grid-cols-1 sm:grid-cols-3 gap-5 border-t border-[#E2E6EC] dark:border-white/[0.06] pt-6">
           <div>
-            <p className="text-[13px] font-mono tabular-nums text-[#4646D8] dark:text-[#9696FF] font-semibold">
+            <p className="text-[13px] font-mono tabular-nums text-[#5B5BF0] dark:text-[#9696FF] font-semibold">
               01
             </p>
-            <p className="mt-0.5 text-[15px] font-bold text-[#0F1419] dark:text-[#EFF3F6]">
+            <p className="mt-0.5 font-display text-[15.5px] font-semibold text-[#0F1419] dark:text-[#F2F2F3]">
               Consensus &amp; splits
             </p>
-            <p className="mt-1 text-[13.5px] leading-relaxed text-[#4B5563] dark:text-[#9BA6B2]">
+            <p className="mt-1 text-[14px] leading-relaxed text-[#4B5563] dark:text-[#8A8F98]">
               See the top verdict alongside the main two-sided disagreements in the thread.
             </p>
           </div>
           <div>
-            <p className="text-[13px] font-mono tabular-nums text-[#4646D8] dark:text-[#9696FF] font-semibold">
+            <p className="text-[13px] font-mono tabular-nums text-[#5B5BF0] dark:text-[#9696FF] font-semibold">
               02
             </p>
-            <p className="mt-0.5 text-[15px] font-bold text-[#0F1419] dark:text-[#EFF3F6]">
-              Side-by-side matrix
+            <p className="mt-0.5 font-display text-[15.5px] font-semibold text-[#0F1419] dark:text-[#F2F2F3]">
+              Verified quotes &amp; mentions
             </p>
-            <p className="mt-1 text-[13.5px] leading-relaxed text-[#4B5563] dark:text-[#9BA6B2]">
-              Compare mentioned products, specs, and sentiment counts with instant web lookup.
+            <p className="mt-1 text-[14px] leading-relaxed text-[#4B5563] dark:text-[#8A8F98]">
+              Every quote is verified against the source and every mention count is checked by code.
             </p>
           </div>
           <div>
-            <p className="text-[13px] font-mono tabular-nums text-[#4646D8] dark:text-[#9696FF] font-semibold">
+            <p className="text-[13px] font-mono tabular-nums text-[#5B5BF0] dark:text-[#9696FF] font-semibold">
               03
             </p>
-            <p className="mt-0.5 text-[15px] font-bold text-[#0F1419] dark:text-[#EFF3F6]">
-              Verified quotes &amp; links
+            <p className="mt-0.5 font-display text-[15.5px] font-semibold text-[#0F1419] dark:text-[#F2F2F3]">
+              Follow-up Q&amp;A
             </p>
-            <p className="mt-1 text-[13.5px] leading-relaxed text-[#4B5563] dark:text-[#9BA6B2]">
-              Every quote is verified against the source and every link can be opened or summarized.
+            <p className="mt-1 text-[14px] leading-relaxed text-[#4B5563] dark:text-[#8A8F98]">
+              Ask follow-up questions grounded strictly in the original thread comments.
             </p>
           </div>
         </div>
 
         {(onLoadSample || onGoToSearch) && (
-          <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+          <div className="mt-6 flex flex-wrap items-center gap-2.5">
             {onLoadSample && (
               <button
                 type="button"
                 onClick={onLoadSample}
-                className="min-h-[42px] px-4 rounded-xl text-[14px] font-semibold border border-[#D4DBE2] dark:border-[#2C3642] bg-[#F7F8FA] dark:bg-[#0D1116] text-[#0F1419] dark:text-[#EFF3F6] hover:border-[#5B5BF0]/60 inline-flex items-center gap-2 transition-colors duration-150 whitespace-nowrap"
+                className="min-h-[42px] px-4 rounded-full text-[14px] font-semibold border border-[#D4DBE2] dark:border-white/[0.1] bg-[#FFFFFF] dark:bg-[#141416] text-[#0F1419] dark:text-[#F2F2F3] hover:border-[#5B5BF0]/60 active:scale-[0.98] inline-flex items-center gap-2 transition-[border-color,transform] duration-150 whitespace-nowrap"
               >
                 <FileText className="w-4 h-4 text-[#5B5BF0] dark:text-[#9696FF]" aria-hidden="true" />
                 <span>Try sample thread</span>
@@ -678,10 +695,10 @@ export function SummaryFeed({
               <button
                 type="button"
                 onClick={onGoToSearch}
-                className="min-h-[42px] px-4 rounded-xl text-[14px] font-semibold bg-[#5B5BF0] text-white hover:bg-[#4949DC] inline-flex items-center gap-2 transition-colors duration-150 whitespace-nowrap"
+                className="min-h-[42px] px-4 rounded-full text-[14px] font-semibold bg-[#0F1419] dark:bg-[#F2F2F3] text-white dark:text-[#0B0B0D] hover:opacity-90 active:scale-[0.98] inline-flex items-center gap-2 transition-[opacity,transform] duration-150 whitespace-nowrap"
               >
                 <Search className="w-4 h-4" aria-hidden="true" />
-                <span>Search the web for threads</span>
+                <span>Search threads</span>
               </button>
             )}
           </div>
@@ -725,13 +742,16 @@ export function SummaryFeed({
     (q) => !followUps.some((turn) => turn.question.toLowerCase() === q.toLowerCase()),
   );
 
-  // Reading text: Newsreader serif 18px, line-height 1.65
-  const readingBodyClass = compactView
-    ? 'font-reading text-[17px] leading-[1.55] text-[#27303A] dark:text-[#D5DEE6]'
-    : 'font-reading text-[18px] leading-[1.65] text-[#27303A] dark:text-[#D5DEE6]';
+  const shouldChoreograph = !isRestoredFromHistory && !reducedMotion;
+  const staggerStyle = (index: number): CSSProperties =>
+    shouldChoreograph
+      ? ({ '--stagger-ms': `${UNEVEN_STAGGER_MS[index] ?? index * 70}ms` } as CSSProperties)
+      : {};
+  const revealClass = shouldChoreograph ? 'tw-section-reveal' : '';
 
-  const sectionGapClass = compactView ? 'space-y-4' : 'space-y-5';
-  const sectionPadClass = compactView ? 'p-4 sm:p-5' : 'p-5 sm:p-6';
+  const readingProseClass = compactView
+    ? 'font-reading text-[16.5px] leading-[1.6]'
+    : 'font-reading text-[18px] leading-[1.65]';
 
   const handleVerifyQuote = (quote: string) => {
     const clean = quote.trim();
@@ -749,6 +769,10 @@ export function SummaryFeed({
     summary.mentioned_items.some((i) => i.sentiment === s),
   );
 
+  const sortedMentions = summary.mentioned_items
+    .slice()
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
   const filteredMentions = summary.mentioned_items
     .filter((item) => sentimentFilter === 'all' || item.sentiment === sentimentFilter)
     .slice()
@@ -758,6 +782,13 @@ export function SummaryFeed({
         : b.count - a.count || a.name.localeCompare(b.name),
     );
 
+  const visualCat = inferVisualThreadCategory(
+    summary.thread_type,
+    summary.title,
+    summary.tldr,
+  );
+  const catMeta = VISUAL_CATEGORY_META[visualCat];
+
   const topicGoogleUrl = buildGoogleSearchUrl(summary.title);
   const isOriginalBookmarked = safeOriginalUrl ? bookmarkedUrls.has(safeOriginalUrl) : false;
 
@@ -765,654 +796,1178 @@ export function SummaryFeed({
     lightboxIndex !== null ? visibleImages[lightboxIndex] ?? null : null;
   const safeLightboxUrl = activeLightboxImage ? safeHttpUrl(activeLightboxImage.url) : null;
 
-  // Deterministic animation key per loaded summary so stagger plays once on first render
-  const summaryRenderKey = `${summary.title}::${provider}::${summary.estimated_comments}`;
+  const summaryRenderKey = `${summary.title}::${provider}::${summary.estimated_comments}::${bcp47Lang}`;
 
-  // Stagger counter for sequential 50ms section reveal
-  let staggerCounter = 0;
-  const nextStagger = () => {
-    const current = staggerCounter;
-    staggerCounter += 1;
-    return staggerStyle(current);
-  };
+  const visibleAgreements = summary.agreement.slice(
+    0,
+    showAllMap.agreement ? summary.agreement.length : 7,
+  );
+  const visibleDisagreements = summary.disagreements.slice(
+    0,
+    showAllMap.disagreements ? summary.disagreements.length : 4,
+  );
+  const visibleComparisons = comparisons.slice(
+    0,
+    showAllMap.comparison ? comparisons.length : 4,
+  );
+  const visibleCompMentions = filteredMentions.slice(
+    0,
+    showAllMap.comparison ? filteredMentions.length : 6,
+  );
+  const visibleMentions = sortedMentions.slice(
+    0,
+    showAllMap.mentioned ? sortedMentions.length : 4,
+  );
+  const visibleQuotes = summary.key_quotes.slice(
+    0,
+    showAllMap.quotes ? summary.key_quotes.length : 6,
+  );
+  const visibleCaveats = summary.caveats.slice(
+    0,
+    showAllMap.caveats ? summary.caveats.length : 5,
+  );
+  const visibleLinks = extractedLinks.slice(
+    0,
+    showAllMap.source ? extractedLinks.length : 3,
+  );
 
-  return (
-    <div key={summaryRenderKey} aria-live="polite" className="space-y-4">
-      {/* Slim sticky section jump bar above the results */}
-      {jumpBarAnchors.length >= 2 && (
-        <nav
-          data-no-print="true"
-          aria-label="Jump to summary section"
-          className="sticky top-[64px] z-20 rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF]/92 dark:bg-[#14191F]/92 backdrop-blur-md px-2 sm:px-3 shadow-[0_6px_18px_-14px_rgba(15,20,25,0.28)]"
-        >
-          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
-            {jumpBarAnchors.map((sec) => {
-              const isActive = activeSectionId === sec.id;
-              return (
-                <button
-                  key={sec.id}
-                  type="button"
-                  aria-current={isActive ? 'location' : undefined}
-                  onClick={() => scrollToSection(sec.id)}
-                  className={`relative h-[42px] px-3 inline-flex items-center text-[13.5px] font-medium whitespace-nowrap shrink-0 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-3px] focus-visible:outline-[#5B5BF0] ${
-                    isActive
-                      ? 'text-[#4646D8] dark:text-[#9696FF] font-semibold'
-                      : 'text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
-                  }`}
-                >
-                  <span>{sec.label}</span>
-                  <span
-                    aria-hidden="true"
-                    className={`absolute left-2 right-2 bottom-0 h-[2.5px] rounded-full bg-[#5B5BF0] transition-[opacity,transform] duration-150 ${
-                      isActive ? 'opacity-100 scale-x-100' : 'opacity-0 scale-x-50'
-                    }`}
-                  />
-                </button>
-              );
-            })}
+  const displayComments =
+    commentSortMode === 'top' && scoredComments.length > 0
+      ? sortCommentsByTopScore(parsedComments)
+      : parsedComments;
+  const visibleComments = displayComments.slice(
+    0,
+    showAllMap.comments ? displayComments.length : 6,
+  );
+
+  const agreementBars = buildAgreementBars(summary);
+  const sourceDomainText = safeOriginalUrl
+    ? sourceLabel || formatDisplayDomain(safeOriginalUrl)
+    : 'Pasted text';
+
+  const renderSourceAttribution = () =>
+    safeOriginalUrl ? (
+      <a
+        href={safeOriginalUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="inline-flex items-center gap-1 font-medium text-[#4646D8] dark:text-[#9696FF] hover:underline underline-offset-2"
+      >
+        <span>{sourceDomainText}</span>
+        <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+      </a>
+    ) : (
+      <span>{sourceDomainText}</span>
+    );
+
+  const renderDisagreementList = (items: typeof summary.disagreements) => (
+    <div className="space-y-5">
+      {items.map((item, idx) => (
+        <div key={idx} className="group space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[15.5px] font-semibold text-[#0F1419] dark:text-[#F2F2F3]">
+              <LinkifiedText text={item.topic} terms={activeTerms} />
+            </h3>
+            <HoverGoogleSearchButton
+              query={`${summary.title} ${item.topic}`}
+              label={item.topic}
+            />
           </div>
-        </nav>
-      )}
-
-      <article className="rounded-2xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF] dark:bg-[#14191F] p-5 sm:p-7">
-        {/* Clean unboxed typographic metadata row + density toggle */}
-        <header className="tw-section-reveal" style={nextStagger()}>
-          <div className="flex items-start sm:items-center justify-between gap-3 mb-3">
-            <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] font-medium text-[#4B5563] dark:text-[#9BA6B2]">
-              <span className="capitalize font-semibold text-[#0F1419] dark:text-[#EFF3F6]">
-                {summary.thread_type}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>via {provider}</span>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums text-[#0F1419] dark:text-[#EFF3F6] font-semibold">
-                {summary.agreement_level}% consensus
-              </span>
-              {readingTimeSaved !== '—' && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">{readingTimeSaved} saved</span>
-                </>
-              )}
-              {safeOriginalUrl && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <a
-                    href={safeOriginalUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title={safeOriginalUrl}
-                    className="inline-flex items-center gap-1 text-[#4646D8] dark:text-[#9696FF] hover:underline underline-offset-2 transition-colors duration-150"
-                  >
-                    <span>{sourceLabel || formatDisplayDomain(safeOriginalUrl)}</span>
-                    <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
-                  </a>
-                  {typeof sourceChars === 'number' && (
-                    <span className="tabular-nums text-[13px]">
-                      ({sourceChars.toLocaleString('en-US')} chars)
-                    </span>
-                  )}
-                  {onToggleBookmark && (
-                    <button
-                      type="button"
-                      data-no-print="true"
-                      onClick={() =>
-                        onToggleBookmark({
-                          title: summary.title,
-                          url: safeOriginalUrl,
-                          domain: formatDisplayDomain(safeOriginalUrl),
-                          snippet: summary.tldr,
-                          sourceKind: 'thread',
-                          isDirect: true,
-                        })
-                      }
-                      className={`inline-flex items-center gap-1 text-[13px] font-medium transition-colors duration-150 ${
-                        isOriginalBookmarked
-                          ? 'text-[#4646D8] dark:text-[#9696FF]'
-                          : 'text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
-                      }`}
-                      aria-pressed={isOriginalBookmarked}
-                    >
-                      {isOriginalBookmarked ? (
-                        <BookmarkCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                      ) : (
-                        <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
-                      )}
-                      <span>{isOriginalBookmarked ? 'Saved' : 'Save'}</span>
-                    </button>
-                  )}
-                </>
-              )}
+          <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-stretch sm:items-center gap-3">
+            <div className="border-l-2 border-[#2563EB] dark:border-[#5B8CFF] pl-3.5 py-1 text-[15px] leading-relaxed text-[#1F2937] dark:text-[#C9CED6]">
+              <LinkifiedText text={item.sides[0]} terms={activeTerms} />
             </div>
-
-            <button
-              data-no-print="true"
-              type="button"
-              onClick={() => setCompactView((prev) => !prev)}
-              aria-pressed={compactView}
-              className="min-h-[36px] px-3 rounded-lg text-[13px] font-medium bg-[#F7F8FA] dark:bg-[#0D1116] border border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] hover:border-[#5B5BF0]/50 inline-flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap shrink-0"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{compactView ? 'Compact' : 'Standard'}</span>
-            </button>
+            <span className="mx-auto text-[12px] font-semibold uppercase tracking-wide text-[#4B5563] dark:text-[#8A8F98] shrink-0">
+              vs
+            </span>
+            <div className="border-l-2 border-[#D97706] dark:border-[#F5B13D] pl-3.5 py-1 text-[15px] leading-relaxed text-[#1F2937] dark:text-[#C9CED6]">
+              <LinkifiedText text={item.sides[1]} terms={activeTerms} />
+            </div>
           </div>
+        </div>
+      ))}
+    </div>
+  );
 
-          {/* Title & TL;DR */}
-          <h1 className="font-sans text-[24px] sm:text-[29px] font-bold leading-tight tracking-[-0.02em] text-[#0F1419] dark:text-[#EFF3F6] text-balance">
-            <LinkifiedText text={summary.title} terms={activeTerms} />
-          </h1>
-          <p className={`mt-3 ${readingBodyClass}`}>
-            <LinkifiedText text={summary.tldr} terms={activeTerms} />
-          </p>
-        </header>
-
-        {/* Core ordered summary sections */}
-        <div className={`mt-6 ${sectionGapClass}`}>
-          {/* 1. HERO — Best answer (orange-red #FF4500 reserved exclusively here) */}
-          {summary.best_answer && (
-            <section
-              id="section-best-answer"
-              aria-labelledby="heading-best-answer"
-              style={nextStagger()}
-              className={`tw-section-reveal scroll-mt-[120px] rounded-xl border border-[#FF4500]/18 dark:border-[#FF4500]/22 border-l-[4px] border-l-[#FF4500] bg-[#FF4500]/[0.04] dark:bg-[#FF4500]/[0.06] ${sectionPadClass}`}
-            >
-              <div className="flex items-center gap-2.5 mb-3">
-                <span
-                  aria-hidden="true"
-                  className="w-7 h-7 rounded-lg bg-[#FF4500]/12 dark:bg-[#FF4500]/20 text-[#C43400] dark:text-[#FF7D4D] flex items-center justify-center shrink-0"
-                >
-                  <Award className="w-4 h-4" />
-                </span>
-                <h2
-                  id="heading-best-answer"
-                  className="text-[20px] font-bold tracking-[-0.015em] text-[#0F1419] dark:text-[#EFF3F6]"
-                >
-                  Best answer
-                </h2>
-              </div>
-              <p className="font-reading text-[20px] leading-[1.6] font-medium text-[#0F1419] dark:text-[#FFFFFF]">
-                <LinkifiedText text={summary.best_answer.summary} terms={activeTerms} />
-              </p>
-              {summary.best_answer.why && (
-                <p className="mt-2.5 font-reading text-[18px] leading-[1.65] text-[#374151] dark:text-[#CBD5DF]">
-                  <LinkifiedText text={summary.best_answer.why} terms={activeTerms} />
-                </p>
-              )}
-            </section>
-          )}
-
-          {/* 2. What people agree on (green #16A34A) */}
-          {summary.agreement.length > 0 && (
-            <section
-              id="section-agreement"
-              aria-labelledby="heading-agreement"
-              style={nextStagger()}
-              className={`tw-section-reveal scroll-mt-[120px] rounded-xl border border-[#16A34A]/14 dark:border-[#16A34A]/20 border-l-[3px] border-l-[#16A34A] bg-[#16A34A]/[0.04] dark:bg-[#16A34A]/[0.05] ${sectionPadClass}`}
-            >
-              <div className="flex items-center gap-2.5 mb-3.5">
-                <span
-                  aria-hidden="true"
-                  className="w-7 h-7 rounded-lg bg-[#16A34A]/12 dark:bg-[#16A34A]/20 text-[#127A38] dark:text-[#4ADE80] flex items-center justify-center shrink-0"
-                >
-                  <CheckCircle2 className="w-4 h-4" />
-                </span>
-                <h2
-                  id="heading-agreement"
-                  className="text-[20px] font-bold tracking-[-0.015em] text-[#0F1419] dark:text-[#EFF3F6]"
-                >
-                  What people agree on
-                </h2>
-              </div>
-              <ul className="space-y-2.5">
-                {summary.agreement.map((point, idx) => (
-                  <li key={idx} className="flex items-start gap-2.5">
-                    <span
-                      aria-hidden="true"
-                      className="w-1.5 h-1.5 rounded-full bg-[#16A34A] dark:bg-[#4ADE80] shrink-0 mt-[13px]"
-                    />
-                    <span className={readingBodyClass}>
-                      <LinkifiedText text={point} terms={activeTerms} />
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-
-          {/* 3. Where they disagree (amber #D97706 + blue & orange side cards with vs badge) */}
-          {summary.disagreements.length > 0 && (
-            <section
-              id="section-disagreements"
-              aria-labelledby="heading-disagreements"
-              style={nextStagger()}
-              className={`tw-section-reveal scroll-mt-[120px] rounded-xl border border-[#D97706]/16 dark:border-[#D97706]/22 border-l-[3px] border-l-[#D97706] bg-[#D97706]/[0.04] dark:bg-[#D97706]/[0.05] ${sectionPadClass}`}
-            >
-              <div className="flex items-center gap-2.5 mb-4">
-                <span
-                  aria-hidden="true"
-                  className="w-7 h-7 rounded-lg bg-[#D97706]/14 dark:bg-[#D97706]/22 text-[#9A5200] dark:text-[#FBBF24] flex items-center justify-center shrink-0"
-                >
-                  <Scale className="w-4 h-4" />
-                </span>
-                <h2
-                  id="heading-disagreements"
-                  className="text-[20px] font-bold tracking-[-0.015em] text-[#0F1419] dark:text-[#EFF3F6]"
-                >
-                  Where they disagree
-                </h2>
-              </div>
-              <div className="space-y-5">
-                {summary.disagreements.map((item, idx) => (
-                  <div key={idx} className="group space-y-2.5">
+  const renderComparisonBody = (
+    compRows: typeof comparisons,
+    mentionCards: typeof filteredMentions,
+  ) => (
+    <div className="space-y-4">
+      {compRows.length > 0 && (
+        <div className="divide-y divide-[#E2E6EC] dark:divide-white/[0.06]">
+          {compRows.map((row, rIdx) => (
+            <div key={rIdx} className="py-3.5 first:pt-0 last:pb-0">
+              <h3 className="text-[15px] font-semibold text-[#0F1419] dark:text-[#F2F2F3] mb-2">
+                <LinkifiedText text={row.aspect} terms={activeTerms} />
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {row.options.map((opt, oIdx) => (
+                  <div key={oIdx} className="group min-w-0">
                     <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-[15.5px] font-semibold text-[#0F1419] dark:text-[#EFF3F6]">
-                        <LinkifiedText text={item.topic} terms={activeTerms} />
-                      </h3>
-                      <HoverGoogleSearchButton
-                        query={`${summary.title} ${item.topic}`}
-                        label={item.topic}
-                      />
+                      <p className="text-[14.5px] font-semibold text-[#0F1419] dark:text-[#F2F2F3] break-words">
+                        <LinkifiedText text={opt.name} terms={activeTerms} />
+                      </p>
+                      <HoverGoogleSearchButton query={opt.name} label={opt.name} />
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-stretch sm:items-center gap-2.5">
-                      <div className="rounded-xl border border-[#2563EB]/25 dark:border-[#2563EB]/32 bg-[#2563EB]/[0.06] dark:bg-[#2563EB]/[0.12] p-3.5 sm:p-4">
-                        <p className={readingBodyClass}>
-                          <LinkifiedText text={item.sides[0]} terms={activeTerms} />
-                        </p>
-                      </div>
-                      <span className="self-center mx-auto inline-flex items-center justify-center rounded-full border border-[#D4DBE2] dark:border-[#323D49] bg-[#FFFFFF] dark:bg-[#14191F] px-2.5 py-0.5 text-[13px] font-semibold uppercase tracking-wide text-[#4B5563] dark:text-[#CBD5DF] shrink-0">
-                        vs
-                      </span>
-                      <div className="rounded-xl border border-[#EA580C]/25 dark:border-[#EA580C]/32 bg-[#EA580C]/[0.06] dark:bg-[#EA580C]/[0.12] p-3.5 sm:p-4">
-                        <p className={readingBodyClass}>
-                          <LinkifiedText text={item.sides[1]} terms={activeTerms} />
-                        </p>
-                      </div>
-                    </div>
+                    <p className="mt-1 text-[14.5px] leading-relaxed text-[#374151] dark:text-[#C9CED6]">
+                      <LinkifiedText text={opt.detail} terms={activeTerms} />
+                    </p>
                   </div>
                 ))}
               </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {compRows.length === 0 && summary.mentioned_items.length >= 2 && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {availableSentiments.length >= 2 ? (
+              <div
+                role="group"
+                aria-label="Filter comparison by sentiment"
+                className="inline-flex flex-wrap rounded-full p-0.5 border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F]"
+              >
+                <button
+                  type="button"
+                  onClick={() => setSentimentFilter('all')}
+                  aria-pressed={sentimentFilter === 'all'}
+                  className={`min-h-[30px] px-3 rounded-full text-[12.5px] font-medium transition-colors duration-150 ${
+                    sentimentFilter === 'all'
+                      ? 'bg-[#5B5BF0] text-white'
+                      : 'text-[#4B5563] dark:text-[#8A8F98] hover:text-[#0F1419] dark:hover:text-[#F2F2F3]'
+                  }`}
+                >
+                  All ({summary.mentioned_items.length})
+                </button>
+                {availableSentiments.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setSentimentFilter(sentimentFilter === s ? 'all' : s)}
+                    aria-pressed={sentimentFilter === s}
+                    className={`min-h-[30px] px-3 rounded-full text-[12.5px] font-medium capitalize transition-colors duration-150 ${
+                      sentimentFilter === s
+                        ? 'bg-[#5B5BF0] text-white'
+                        : 'text-[#4B5563] dark:text-[#8A8F98] hover:text-[#0F1419] dark:hover:text-[#F2F2F3]'
+                    }`}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <span />
+            )}
+            <button
+              type="button"
+              onClick={() =>
+                setMentionSort((prev) => (prev === 'mentions' ? 'name' : 'mentions'))
+              }
+              className="min-h-[30px] px-3 rounded-full text-[12.5px] font-medium border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F] text-[#374151] dark:text-[#C9CED6] inline-flex items-center gap-1.5"
+            >
+              <ArrowUpDown className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{mentionSort === 'mentions' ? 'Sort: mentions' : 'Sort: name'}</span>
+            </button>
+          </div>
+
+          <div className="divide-y divide-[#E2E6EC] dark:divide-white/[0.06]">
+            {mentionCards.map((item) => {
+              const isSelected = selectedMention === item.name;
+              const iconColor = mentionColorMap.get(item.name) ?? '#5B5BF0';
+              return (
+                <div
+                  key={item.name}
+                  className={`group py-3 transition-colors duration-150 ${
+                    isSelected ? 'bg-[#5B5BF0]/[0.06] -mx-2 px-2 rounded-xl' : ''
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        aria-hidden="true"
+                        style={{ backgroundColor: iconColor }}
+                        className="w-6 h-6 rounded-full shrink-0 flex items-center justify-center text-white text-[12px] font-semibold"
+                      >
+                        {item.name.charAt(0).toUpperCase()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onSelectMention(isSelected ? null : item.name)}
+                        aria-pressed={isSelected}
+                        className="text-left text-[15px] font-semibold text-[#0F1419] dark:text-[#F2F2F3] hover:text-[#5B5BF0] dark:hover:text-[#9696FF] break-words min-w-0"
+                      >
+                        <LinkifiedText text={item.name} terms={activeTerms} />
+                      </button>
+                      <span className="text-[12.5px] text-[#4B5563] dark:text-[#8A8F98] tabular-nums">
+                        · {formatMentionCount(item.count)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <HoverGoogleSearchButton query={item.name} label={item.name} />
+                      <SentimentBadge sentiment={item.sentiment} compact />
+                    </div>
+                  </div>
+                  <p className="mt-1.5 pl-8 text-[14.5px] leading-relaxed text-[#374151] dark:text-[#C9CED6] break-words">
+                    <LinkifiedText text={item.note} terms={activeTerms} />
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const renderQuotesList = (quotes: string[], closeOnVerify = false) =>
+    quotes.length > 0 ? (
+      <div className="flex flex-col gap-5 max-w-[72ch]">
+        {quotes.map((quote, idx) => {
+          const attribution = findCommentAttribution(quote, parsedComments);
+          return (
+            <blockquote
+              key={idx}
+              className="group border-l-2 border-[#7C3AED]/45 dark:border-[#C4B5FD]/35 pl-4 flex flex-col gap-1.5"
+            >
+              <p className={`italic ${readingProseClass} text-[#1F2937] dark:text-[#E5E7EB]`}>
+                “
+                <span
+                  className={`quote-highlight ${
+                    shouldChoreograph ? 'tw-quote-swipe' : ''
+                  }`}
+                >
+                  <LinkifiedText text={quote} terms={activeTerms} />
+                </span>
+                ”
+              </p>
+              <div
+                data-no-print="true"
+                className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] text-[#4B5563] dark:text-[#9CA3AF]"
+              >
+                <span className="font-semibold text-[#0F1419] dark:text-[#F2F2F3]">
+                  {attribution?.author ?? 'Thread commenter'}
+                </span>
+                {attribution?.score !== null && attribution?.score !== undefined && (
+                  <span className="tabular-nums font-mono text-[12.5px]">
+                    · {attribution.score > 0 ? `+${attribution.score}` : attribution.score} pts
+                  </span>
+                )}
+                <span>· Source: {renderSourceAttribution()}</span>
+                {sourceText.trim().length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (closeOnVerify) setExpandedTile(null);
+                      handleVerifyQuote(quote);
+                    }}
+                    className="font-medium text-[#2563EB] dark:text-[#5B8CFF] hover:underline underline-offset-2 ml-1"
+                  >
+                    Verify in thread
+                  </button>
+                )}
+                <HoverGoogleSearchButton
+                  query={quote}
+                  label={`quote: ${quote.slice(0, 40)}`}
+                />
+              </div>
+            </blockquote>
+          );
+        })}
+      </div>
+    ) : (
+      <p className="text-[15px] text-[#4B5563] dark:text-[#8A8F98]">
+        No verbatim quotes verified from the thread text.
+      </p>
+    );
+
+  const renderExpandModal = (): ReactNode => {
+    if (!expandedTile) return null;
+
+    let modalTitle = '';
+    let modalBody: ReactNode = null;
+
+    switch (expandedTile) {
+      case 'best_answer':
+        modalTitle = labels.bestAnswer;
+        modalBody = (
+          <BestAnswerGradientCard
+            badgeLabel={labels.bestAnswer}
+            rightCaption="Top consensus pick"
+            headline={
+              summary.best_answer?.summary ??
+              'No single consensus verdict emerged across replies.'
+            }
+            why={summary.best_answer?.why}
+            reducedMotion={reducedMotion}
+          />
+        );
+        break;
+      case 'agreement':
+        modalTitle = labels.agreement;
+        modalBody = (
+          <ul className={`${readingProseClass} text-[#1F2937] dark:text-[#C9CED6] space-y-3 pl-5 list-disc`}>
+            {summary.agreement.map((pt, idx) => (
+              <li key={idx}>
+                <LinkifiedText text={pt} terms={activeTerms} />
+              </li>
+            ))}
+          </ul>
+        );
+        break;
+      case 'disagreements':
+        modalTitle = labels.disagreements;
+        modalBody = renderDisagreementList(summary.disagreements);
+        break;
+      case 'comparison':
+        modalTitle = labels.comparison;
+        modalBody = renderComparisonBody(comparisons, filteredMentions);
+        break;
+      case 'mentioned':
+        modalTitle = labels.mentionedInThread;
+        modalBody = (
+          <MentionedInThreadTile
+            heading={labels.mentionedInThread}
+            items={sortedMentions}
+            selectedMention={selectedMention}
+            onSelectMention={(n) => {
+              setExpandedTile(null);
+              onSelectMention(n);
+            }}
+            active
+            animateStagger={false}
+            reducedMotion
+            showSearchHover
+          />
+        );
+        break;
+      case 'quotes':
+        modalTitle = labels.keyQuotes;
+        modalBody = renderQuotesList(summary.key_quotes, true);
+        break;
+      case 'caveats':
+        modalTitle = labels.caveats;
+        modalBody = (
+          <ul className="text-[15px] leading-relaxed text-[#1F2937] dark:text-[#C9CED6] space-y-2.5 pl-5 list-disc">
+            {summary.caveats.map((cav, idx) => (
+              <li key={idx}>
+                <LinkifiedText text={cav} terms={activeTerms} />
+              </li>
+            ))}
+          </ul>
+        );
+        break;
+      case 'stats':
+        modalTitle = 'Thread stats';
+        modalBody = (
+          <ThreadStatsDotTile
+            commentsAnalyzed={summary.estimated_comments}
+            disagreementsCount={summary.disagreements.length}
+            providerLabel={provider}
+            readingTimeSaved={readingTimeSaved}
+            sourceUrl={safeOriginalUrl}
+            sourceLabel={sourceLabel}
+            active
+            reducedMotion
+          />
+        );
+        break;
+    }
+
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={modalTitle}
+        className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-black/70 backdrop-blur-xs"
+      >
+        <button
+          type="button"
+          aria-label="Close expanded tile backdrop"
+          onClick={() => setExpandedTile(null)}
+          className="fixed inset-0 cursor-default"
+        />
+        <div
+          lang={bcp47Lang}
+          className="relative z-10 w-full max-w-3xl max-h-[88vh] rounded-[28px] border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#141416] text-[#0F1419] dark:text-[#F2F2F3] p-6 sm:p-8 flex flex-col shadow-2xl"
+        >
+          <div className="flex items-start justify-between gap-3 mb-5 shrink-0">
+            <h2 className="font-display text-[22px] font-semibold tracking-[-0.02em]">
+              {modalTitle}
+            </h2>
+            <button
+              type="button"
+              onClick={() => setExpandedTile(null)}
+              aria-label="Close modal"
+              className="w-9 h-9 rounded-full flex items-center justify-center text-[#4B5563] dark:text-[#8A8F98] hover:bg-black/5 dark:hover:bg-white/[0.08]"
+            >
+              <X className="w-5 h-5" aria-hidden="true" />
+            </button>
+          </div>
+          <div className="overflow-y-auto pr-1 flex-1">{modalBody}</div>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <motion.div
+      key={summaryRenderKey}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: shouldChoreograph ? 0.2 : 0.08, ease: [0.22, 1, 0.36, 1] }}
+      lang={bcp47Lang}
+      aria-live="polite"
+      className="space-y-5"
+    >
+      {summary.language_fallback_note && (
+        <div
+          role="status"
+          className="rounded-2xl border border-[#F5B13D]/35 bg-[#F5B13D]/10 px-4 py-3 text-[14px] font-medium text-[#9A5200] dark:text-[#F5B13D] flex items-center gap-2.5"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{summary.language_fallback_note}</span>
+        </div>
+      )}
+
+      {/* 2-Column 70% Reading Text / 30% Bento Tiles split */}
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,7fr)_minmax(240px,3fr)] gap-7 items-start">
+        {/* CENTER COLUMN (70%): Text-first reading column */}
+        <main className="flex flex-col min-w-0 px-0.5 lg:px-1">
+          {/* Meta row with explicit Source & Comment Count */}
+          <div
+            style={staggerStyle(0)}
+            className={`${revealClass} flex flex-wrap items-center justify-between gap-2 pb-3`}
+          >
+            <div className="flex items-start gap-2 text-[13px] leading-snug text-[#4B5563] dark:text-[#9CA3AF]">
+              <span
+                aria-hidden="true"
+                className={`w-6 h-6 rounded-full inline-flex items-center justify-center font-semibold text-[11.5px] shrink-0 ${catMeta.chipClass}`}
+              >
+                {summary.thread_type.charAt(0).toUpperCase()}
+              </span>
+              <span className="pt-0.5">
+                <strong className="font-medium text-[#0F1419] dark:text-[#F2F2F3] capitalize">
+                  {summary.thread_type}
+                </strong>{' '}
+                · Source: {renderSourceAttribution()} · answered by {provider} ·{' '}
+                {summary.estimated_comments} comments
+              </span>
+            </div>
+
+            <div data-no-print="true" className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setCompactView((prev) => !prev)}
+                aria-pressed={compactView}
+                className="min-h-[30px] px-2.5 rounded-full text-[12.5px] font-medium border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F] text-[#374151] dark:text-[#C9CED6] hover:border-[#5B5BF0] inline-flex items-center gap-1"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{compactView ? 'Compact' : 'Standard'}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Title + Prominent Highlight Bar + TL;DR */}
+          <div style={staggerStyle(0)} className={revealClass}>
+            <h1 className="font-display text-[28px] sm:text-[32px] font-bold tracking-[-0.025em] leading-[1.15] text-[#0F1419] dark:text-[#F2F2F3] pb-3 text-balance">
+              <LinkifiedText text={summary.title} terms={activeTerms} />
+            </h1>
+
+            {/* Prominent Top Highlight Bar */}
+            <div
+              data-no-print="true"
+              aria-label="Highlight keywords"
+              className="mb-4 py-2.5 px-3.5 rounded-2xl border border-[#E2E6EC] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F]/80 flex flex-wrap items-center gap-1.5"
+            >
+              <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#0F1419] dark:text-[#F2F2F3] mr-1">
+                <Highlighter className="w-3.5 h-3.5 text-[#D97706] dark:text-[#F5B13D]" aria-hidden="true" />
+                <span>Highlights</span>
+              </span>
+
+              {highlightedWords.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHighlightAll((prev) => !prev);
+                    setActiveHighlightWord(null);
+                  }}
+                  aria-pressed={highlightAll}
+                  className={`min-h-[28px] px-2.5 rounded-full border text-[12px] font-medium transition-colors duration-150 ${
+                    highlightAll
+                      ? 'bg-[#F5B13D]/25 border-[#D97706]/50 text-[#92400E] dark:text-[#FEF08A]'
+                      : 'border-[#DCE2E7] dark:border-white/[0.1] text-[#374151] dark:text-[#C9CED6] hover:border-[#5B5BF0]'
+                  }`}
+                >
+                  {highlightAll ? 'All active' : 'Show all'}
+                </button>
+              )}
+
+              {highlightedWords.map((word) => {
+                const isSelected = !highlightAll && activeHighlightWord === word;
+                return (
+                  <button
+                    key={word}
+                    type="button"
+                    onClick={() => {
+                      setHighlightAll(false);
+                      setActiveHighlightWord((prev) => (prev === word ? null : word));
+                    }}
+                    aria-pressed={isSelected || highlightAll}
+                    className={`min-h-[28px] px-2.5 rounded-full border text-[12px] font-medium transition-colors duration-150 ${
+                      isSelected || highlightAll
+                        ? 'bg-[#FEF08A]/70 dark:bg-[#F5B13D]/20 border-[#EAB308]/50 dark:border-[#F5B13D]/40 text-[#111827] dark:text-[#FEF08A]'
+                        : 'bg-[#FFFFFF] dark:bg-[#141416] border-[#DCE2E7] dark:border-white/[0.08] text-[#374151] dark:text-[#C9CED6]'
+                    }`}
+                  >
+                    {word}
+                  </button>
+                );
+              })}
+
+              <input
+                type="text"
+                value={customHighlightInput}
+                onChange={(e) => setCustomHighlightInput(e.target.value)}
+                placeholder="+ highlight word"
+                aria-label="Highlight custom word in summary and comments"
+                className="min-h-[28px] w-36 px-2.5 rounded-full text-[12px] border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#141416] text-[#0F1419] dark:text-[#F2F2F3] placeholder:text-[#6B7280] dark:placeholder:text-[#8A8F98] focus:border-[#5B5BF0] focus:outline-none"
+              />
+            </div>
+
+            <p className={`${readingProseClass} text-[#1F2937] dark:text-[#D1D5DB] max-w-[72ch] pb-6 text-pretty`}>
+              <LinkifiedText text={summary.tldr} terms={activeTerms} />
+            </p>
+          </div>
+
+          {/* Best Answer hero card (the SINGLE gradient card) */}
+          {summary.best_answer && (
+            <section
+              id="section-best-answer"
+              aria-label={labels.bestAnswer}
+              style={staggerStyle(1)}
+              className={`${revealClass} pb-7`}
+            >
+              <BestAnswerGradientCard
+                badgeLabel={labels.bestAnswer}
+                rightCaption="Top consensus pick"
+                headline={
+                  <LinkifiedText text={summary.best_answer.summary} terms={[]} />
+                }
+                why={
+                  summary.best_answer.why ? (
+                    <LinkifiedText text={summary.best_answer.why} terms={[]} />
+                  ) : undefined
+                }
+                animateSpring={shouldChoreograph}
+                reducedMotion={reducedMotion || isRestoredFromHistory}
+                bcp47Lang={bcp47Lang}
+                headerAction={
+                  <ExpandTileButton
+                    title={labels.bestAnswer}
+                    onClick={() => setExpandedTile('best_answer')}
+                    toneClass="text-white/80 hover:text-white hover:bg-white/15"
+                  />
+                }
+                footerLeft={
+                  <span>
+                    {summary.agreement_level}% thread agreement · {provider}
+                  </span>
+                }
+                footerRight={
+                  safeOriginalUrl ? (
+                    <a
+                      href={safeOriginalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-medium text-white hover:underline underline-offset-2"
+                    >
+                      <span>Open original thread</span>
+                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                    </a>
+                  ) : undefined
+                }
+              />
             </section>
           )}
 
-          {/* 4. Comparison (blue #2563EB) */}
+          {/* What people agree on */}
+          <section
+            id="section-agreement"
+            aria-labelledby="heading-agreement"
+            style={staggerStyle(2)}
+            className={`${revealClass} py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] flex flex-col gap-3.5`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="w-7 h-7 rounded-lg bg-[#16A34A]/14 dark:bg-[#3DDC84]/18 text-[#127A38] dark:text-[#3DDC84] flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                </span>
+                <h2
+                  id="heading-agreement"
+                  className="font-display text-[18px] font-bold text-[#0F1419] dark:text-[#F2F2F3]"
+                >
+                  {labels.agreement}
+                </h2>
+              </div>
+              <ExpandTileButton
+                title={labels.agreement}
+                onClick={() => setExpandedTile('agreement')}
+              />
+            </div>
+
+            {visibleAgreements.length > 0 ? (
+              <ul className={`${readingProseClass} text-[#1F2937] dark:text-[#C9CED6] max-w-[70ch] flex flex-col gap-2.5 pl-5 list-disc`}>
+                {visibleAgreements.map((point, idx) => (
+                  <li key={idx}>
+                    <LinkifiedText text={point} terms={activeTerms} />
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-[15px] text-[#4B5563] dark:text-[#8A8F98]">
+                No strong points of agreement were repeated across comments.
+              </p>
+            )}
+
+            <ShowMoreButton
+              expanded={Boolean(showAllMap.agreement)}
+              hiddenCount={summary.agreement.length - 7}
+              onToggle={() => toggleShowAll('agreement')}
+            />
+          </section>
+
+          {/* Where they disagree */}
+          <section
+            id="section-disagreements"
+            aria-labelledby="heading-disagreements"
+            style={staggerStyle(3)}
+            className={`${revealClass} py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] flex flex-col gap-4`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="w-7 h-7 rounded-lg bg-[#D97706]/14 dark:bg-[#F5B13D]/18 text-[#9A5200] dark:text-[#F5B13D] flex items-center justify-center shrink-0">
+                  <Scale className="w-4 h-4" aria-hidden="true" />
+                </span>
+                <h2
+                  id="heading-disagreements"
+                  className="font-display text-[18px] font-bold text-[#0F1419] dark:text-[#F2F2F3]"
+                >
+                  {labels.disagreements}
+                </h2>
+              </div>
+              <ExpandTileButton
+                title={labels.disagreements}
+                onClick={() => setExpandedTile('disagreements')}
+              />
+            </div>
+
+            {visibleDisagreements.length > 0 ? (
+              renderDisagreementList(visibleDisagreements)
+            ) : (
+              <p className="text-[15px] text-[#4B5563] dark:text-[#8A8F98]">
+                No major disagreements surfaced in this thread.
+              </p>
+            )}
+
+            <ShowMoreButton
+              expanded={Boolean(showAllMap.disagreements)}
+              hiddenCount={summary.disagreements.length - 4}
+              onToggle={() => toggleShowAll('disagreements')}
+            />
+          </section>
+
+          {/* Comparison (when comparison rows or >=2 mentions exist) */}
           {(comparisons.length > 0 || summary.mentioned_items.length >= 2) && (
             <section
               id="section-comparison"
               aria-labelledby="heading-comparison"
-              style={nextStagger()}
-              className={`tw-section-reveal scroll-mt-[120px] rounded-xl border border-[#2563EB]/14 dark:border-[#2563EB]/20 border-l-[3px] border-l-[#2563EB] bg-[#2563EB]/[0.04] dark:bg-[#2563EB]/[0.05] ${sectionPadClass}`}
+              style={staggerStyle(4)}
+              className={`${revealClass} py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] flex flex-col gap-4`}
             >
-              <div className="flex items-center gap-2.5 mb-4">
-                <span
-                  aria-hidden="true"
-                  className="w-7 h-7 rounded-lg bg-[#2563EB]/12 dark:bg-[#2563EB]/20 text-[#1D4ED8] dark:text-[#60A5FA] flex items-center justify-center shrink-0"
-                >
-                  <Columns2 className="w-4 h-4" />
-                </span>
-                <h2
-                  id="heading-comparison"
-                  className="text-[20px] font-bold tracking-[-0.015em] text-[#0F1419] dark:text-[#EFF3F6]"
-                >
-                  Comparison
-                </h2>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-7 h-7 rounded-lg bg-[#2563EB]/14 dark:bg-[#5B8CFF]/18 text-[#1D4ED8] dark:text-[#5B8CFF] flex items-center justify-center shrink-0">
+                    <Columns2 className="w-4 h-4" aria-hidden="true" />
+                  </span>
+                  <h2
+                    id="heading-comparison"
+                    className="font-display text-[18px] font-bold text-[#0F1419] dark:text-[#F2F2F3]"
+                  >
+                    {labels.comparison}
+                  </h2>
+                </div>
+                <ExpandTileButton
+                  title={labels.comparison}
+                  onClick={() => setExpandedTile('comparison')}
+                />
               </div>
 
-              {comparisons.length > 0 && (
-                <div className="space-y-3 mb-4">
-                  {comparisons.map((row, rIdx) => (
-                    <div
-                      key={rIdx}
-                      className="rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF] dark:bg-[#14191F] p-4"
-                    >
-                      <h3 className="text-[15px] font-bold text-[#0F1419] dark:text-[#EFF3F6] mb-3">
-                        <LinkifiedText text={row.aspect} terms={activeTerms} />
-                      </h3>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 divide-y sm:divide-y-0 sm:divide-x divide-[#E2E6EB] dark:divide-[#242C34]">
-                        {row.options.map((opt, oIdx) => (
-                          <div
-                            key={oIdx}
-                            className={`group ${oIdx > 0 ? 'pt-3 sm:pt-0 sm:pl-4' : ''}`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <p className="text-[14px] font-bold text-[#0F1419] dark:text-[#EFF3F6] break-words">
-                                <LinkifiedText text={opt.name} terms={activeTerms} />
-                              </p>
-                              <HoverGoogleSearchButton query={opt.name} label={opt.name} />
-                            </div>
-                            <p className={`mt-1 ${readingBodyClass}`}>
-                              <LinkifiedText text={opt.detail} terms={activeTerms} />
-                            </p>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+              {renderComparisonBody(visibleComparisons, visibleCompMentions)}
 
-              {summary.mentioned_items.length >= 2 && (
-                <div className="space-y-3">
-                  {availableSentiments.length >= 2 && (
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div
-                        role="group"
-                        aria-label="Filter comparison by sentiment"
-                        className="inline-flex flex-wrap rounded-lg p-0.5 border border-[#D4DBE2] dark:border-[#2C3642] bg-[#FFFFFF] dark:bg-[#14191F]"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setSentimentFilter('all')}
-                          aria-pressed={sentimentFilter === 'all'}
-                          className={`min-h-[34px] px-3 rounded-md text-[13px] font-medium transition-colors duration-150 whitespace-nowrap ${
-                            sentimentFilter === 'all'
-                              ? 'bg-[#5B5BF0] text-white'
-                              : 'text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
-                          }`}
-                        >
-                          All ({summary.mentioned_items.length})
-                        </button>
-                        {availableSentiments.map((s) => (
-                          <button
-                            key={s}
-                            type="button"
-                            onClick={() => setSentimentFilter(sentimentFilter === s ? 'all' : s)}
-                            aria-pressed={sentimentFilter === s}
-                            className={`min-h-[34px] px-3 rounded-md text-[13px] font-medium capitalize transition-colors duration-150 whitespace-nowrap ${
-                              sentimentFilter === s
-                                ? 'bg-[#5B5BF0] text-white'
-                                : 'text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
-                            }`}
-                          >
-                            {s}
-                          </button>
-                        ))}
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setMentionSort((prev) => (prev === 'mentions' ? 'name' : 'mentions'))
-                        }
-                        className="min-h-[34px] px-3 rounded-lg text-[13px] font-medium text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] inline-flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap"
-                      >
-                        <ArrowUpDown className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Sort: {mentionSort === 'mentions' ? 'Most mentioned' : 'A–Z'}</span>
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Desktop (>= 900px): full wrapping table, NO horizontal scroll, note column min-w-[280px] */}
-                  <div className="hidden min-[900px]:block rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF] dark:bg-[#14191F]">
-                    <table className="w-full text-left border-collapse text-[14px]">
-                      <thead>
-                        <tr className="border-b border-[#DCE2E7] dark:border-[#242C34] bg-[#F7F8FA] dark:bg-[#0D1116] text-[#4B5563] dark:text-[#9BA6B2] text-[13px]">
-                          <th className="py-3 px-3.5 font-semibold first:rounded-tl-xl">Option</th>
-                          <th className="py-3 px-3 font-semibold">Sentiment</th>
-                          <th className="py-3 px-3 font-semibold">Mentions</th>
-                          <th className="py-3 px-3.5 font-semibold min-w-[280px] last:rounded-tr-xl">
-                            Note
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {filteredMentions.map((item) => {
-                          const avatarBg = mentionColorMap.get(item.name) ?? '#5B5BF0';
-                          const isSelected = selectedMention === item.name;
-                          return (
-                            <tr
-                              key={item.name}
-                              className={`group border-b last:border-b-0 border-[#E5E9EE] dark:border-[#222A33] transition-colors duration-150 ${
-                                isSelected
-                                  ? 'bg-[#5B5BF0]/[0.07] dark:bg-[#5B5BF0]/[0.14]'
-                                  : 'hover:bg-[#F7F8FA] dark:hover:bg-[#1A212A]'
-                              }`}
-                            >
-                              <td className="py-3 px-3.5 align-top whitespace-normal break-words">
-                                <div className="flex items-start justify-between gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => onSelectMention(isSelected ? null : item.name)}
-                                    className="inline-flex items-start gap-2 text-left font-semibold text-[14px] leading-snug text-[#4646D8] dark:text-[#9696FF] hover:underline underline-offset-2 whitespace-normal break-words"
-                                  >
-                                    <span
-                                      aria-hidden="true"
-                                      style={{ backgroundColor: avatarBg }}
-                                      className="w-6 h-6 rounded-md shrink-0 mt-0.5 inline-flex items-center justify-center text-white text-[13px] font-bold"
-                                    >
-                                      {item.name.charAt(0).toUpperCase()}
-                                    </span>
-                                    <span className="break-words">{item.name}</span>
-                                  </button>
-                                  <HoverGoogleSearchButton query={item.name} label={item.name} />
-                                </div>
-                              </td>
-                              <td className="py-3 px-3 align-top whitespace-normal">
-                                <SentimentDotLabel sentiment={item.sentiment} />
-                              </td>
-                              <td className="py-3 px-3 align-top text-[13px] text-[#4B5563] dark:text-[#9BA6B2] tabular-nums whitespace-normal break-words">
-                                {formatMentionCount(item.count)}
-                              </td>
-                              <td className="py-3 px-3.5 align-top min-w-[280px] whitespace-normal break-words font-reading text-[17px] leading-[1.58] text-[#27303A] dark:text-[#D5DEE6]">
-                                <LinkifiedText text={item.note || '—'} terms={activeTerms} />
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  {/* Mobile / Tablet (< 900px): stack each row cleanly as a block */}
-                  <ul className="min-[900px]:hidden space-y-2.5">
-                    {filteredMentions.map((item) => {
-                      const avatarBg = mentionColorMap.get(item.name) ?? '#5B5BF0';
-                      const isSelected = selectedMention === item.name;
-                      return (
-                        <li
-                          key={item.name}
-                          className={`group rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF] dark:bg-[#14191F] p-4 space-y-2 transition-colors duration-150 ${
-                            isSelected
-                              ? 'border-l-[3px] border-l-[#5B5BF0] bg-[#5B5BF0]/[0.06] dark:bg-[#5B5BF0]/[0.14]'
-                              : ''
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => onSelectMention(isSelected ? null : item.name)}
-                              className="inline-flex items-center gap-2.5 text-left font-semibold text-[15px] text-[#4646D8] dark:text-[#9696FF] hover:underline underline-offset-2 break-words min-w-0"
-                            >
-                              <span
-                                aria-hidden="true"
-                                style={{ backgroundColor: avatarBg }}
-                                className="w-6 h-6 rounded-md shrink-0 inline-flex items-center justify-center text-white text-[13px] font-bold"
-                              >
-                                {item.name.charAt(0).toUpperCase()}
-                              </span>
-                              <span className="break-words">{item.name}</span>
-                            </button>
-                            <HoverGoogleSearchButton query={item.name} label={item.name} />
-                          </div>
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
-                            <SentimentDotLabel sentiment={item.sentiment} />
-                            <span aria-hidden="true" className="text-[#4B5563] dark:text-[#9BA6B2]">
-                              ·
-                            </span>
-                            <span className="text-[#4B5563] dark:text-[#9BA6B2] tabular-nums">
-                              {formatMentionCount(item.count)}
-                            </span>
-                          </div>
-                          {item.note && (
-                            <p className="font-reading text-[17px] leading-[1.6] text-[#27303A] dark:text-[#D5DEE6] break-words pt-0.5">
-                              <LinkifiedText text={item.note} terms={activeTerms} />
-                            </p>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              )}
+              <ShowMoreButton
+                expanded={Boolean(showAllMap.comparison)}
+                hiddenCount={
+                  comparisons.length > 0
+                    ? comparisons.length - 4
+                    : filteredMentions.length - 6
+                }
+                onToggle={() => toggleShowAll('comparison')}
+              />
             </section>
           )}
 
-          {/* 5. Key quotes (violet #7C3AED) */}
-          {summary.key_quotes.length > 0 && (
-            <section
-              id="section-quotes"
-              aria-labelledby="heading-quotes"
-              style={nextStagger()}
-              className={`tw-section-reveal scroll-mt-[120px] rounded-xl border border-[#7C3AED]/14 dark:border-[#7C3AED]/20 border-l-[3px] border-l-[#7C3AED] bg-[#7C3AED]/[0.04] dark:bg-[#7C3AED]/[0.05] ${sectionPadClass}`}
-            >
-              <div className="flex items-center gap-2.5 mb-4">
-                <span
-                  aria-hidden="true"
-                  className="w-7 h-7 rounded-lg bg-[#7C3AED]/12 dark:bg-[#7C3AED]/20 text-[#6D28D9] dark:text-[#A78BFA] flex items-center justify-center shrink-0"
-                >
-                  <Quote className="w-4 h-4" />
+          {/* Key quotes */}
+          <section
+            id="section-quotes"
+            aria-labelledby="heading-quotes"
+            style={staggerStyle(5)}
+            className={`${revealClass} py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] flex flex-col gap-4`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="w-7 h-7 rounded-lg bg-[#7C3AED]/14 dark:bg-[#7C3AED]/20 text-[#6D28D9] dark:text-[#C4B5FD] flex items-center justify-center shrink-0">
+                  <Quote className="w-4 h-4" aria-hidden="true" />
                 </span>
                 <h2
                   id="heading-quotes"
-                  className="text-[20px] font-bold tracking-[-0.015em] text-[#0F1419] dark:text-[#EFF3F6]"
+                  className="font-display text-[18px] font-bold text-[#0F1419] dark:text-[#F2F2F3]"
                 >
-                  Key quotes
+                  {labels.keyQuotes}
                 </h2>
               </div>
-              <ul className="space-y-4">
-                {summary.key_quotes.map((quote, idx) => (
-                  <li
-                    key={idx}
-                    className="group rounded-lg -mx-2 px-2 py-1.5 hover:bg-[#7C3AED]/[0.05] dark:hover:bg-[#7C3AED]/[0.08] transition-colors duration-150"
+              <ExpandTileButton
+                title={labels.keyQuotes}
+                onClick={() => setExpandedTile('quotes')}
+              />
+            </div>
+
+            {renderQuotesList(visibleQuotes)}
+
+            <ShowMoreButton
+              expanded={Boolean(showAllMap.quotes)}
+              hiddenCount={summary.key_quotes.length - 6}
+              onToggle={() => toggleShowAll('quotes')}
+            />
+          </section>
+
+          {/* Thread Comments (Always visible prose with Who Commented & Source) */}
+          {parsedComments.length > 0 && (
+            <section
+              id="section-comments"
+              aria-labelledby="heading-comments"
+              style={staggerStyle(6)}
+              className={`${revealClass} py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] flex flex-col gap-4`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-7 h-7 rounded-lg bg-[#5B5BF0]/14 dark:bg-[#9696FF]/18 text-[#4646D8] dark:text-[#9696FF] flex items-center justify-center shrink-0">
+                    <MessageSquare className="w-4 h-4" aria-hidden="true" />
+                  </span>
+                  <h2
+                    id="heading-comments"
+                    className="font-display text-[18px] font-bold text-[#0F1419] dark:text-[#F2F2F3]"
                   >
-                    <blockquote className="font-reading italic text-[18px] leading-[1.65] text-[#0F1419] dark:text-[#EFF3F6]">
-                      <span className="quote-highlight">“{quote}”</span>
-                    </blockquote>
-                    <div
-                      data-no-print="true"
-                      className="mt-1 flex items-center gap-2"
+                    Thread comments ({displayComments.length})
+                  </h2>
+                </div>
+
+                {scoredComments.length >= 2 && (
+                  <div
+                    role="group"
+                    aria-label="Sort thread comments"
+                    className="inline-flex rounded-full p-0.5 border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setCommentSortMode('top')}
+                      aria-pressed={commentSortMode === 'top'}
+                      className={`min-h-[28px] px-2.5 rounded-full text-[12px] font-medium ${
+                        commentSortMode === 'top'
+                          ? 'bg-[#5B5BF0] text-white'
+                          : 'text-[#4B5563] dark:text-[#8A8F98]'
+                      }`}
                     >
-                      {sourceText.trim().length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => handleVerifyQuote(quote)}
-                          className="min-h-[28px] px-2 -ml-2 rounded-md text-[13px] font-medium text-[#4646D8] dark:text-[#9696FF] hover:bg-[#5B5BF0]/10 dark:hover:bg-[#5B5BF0]/18 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 transition-[opacity,background-color] duration-150"
-                        >
-                          Verify in thread
-                        </button>
+                      Top voted
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCommentSortMode('order')}
+                      aria-pressed={commentSortMode === 'order'}
+                      className={`min-h-[28px] px-2.5 rounded-full text-[12px] font-medium ${
+                        commentSortMode === 'order'
+                          ? 'bg-[#5B5BF0] text-white'
+                          : 'text-[#4B5563] dark:text-[#8A8F98]'
+                      }`}
+                    >
+                      Thread order
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="divide-y divide-[#E2E6EC] dark:divide-white/[0.06] max-w-[72ch]">
+                {visibleComments.map((comment) => (
+                  <article
+                    key={comment.id}
+                    className="py-3.5 first:pt-0 last:pb-0 flex flex-col gap-1.5"
+                    style={
+                      comment.depth > 0
+                        ? { paddingLeft: `${Math.min(comment.depth, 2) * 14}px` }
+                        : undefined
+                    }
+                  >
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] text-[#4B5563] dark:text-[#9CA3AF]">
+                      <span className="font-semibold text-[#0F1419] dark:text-[#F2F2F3]">
+                        {comment.author ?? 'Thread commenter'}
+                      </span>
+                      {comment.score !== null && (
+                        <span className="font-mono tabular-nums text-[12px] font-medium text-[#5B5BF0] dark:text-[#9696FF]">
+                          {comment.score > 0 ? `+${comment.score}` : comment.score} pts
+                        </span>
                       )}
-                      <HoverGoogleSearchButton
-                        query={`"${quote}"`}
-                        label={`quote ${idx + 1}`}
-                      />
+                      {comment.timestamp && <span>· {comment.timestamp}</span>}
+                      <span>· Source: {renderSourceAttribution()}</span>
                     </div>
-                  </li>
+                    <p className={`${readingProseClass} text-[#1F2937] dark:text-[#D1D5DB] break-words`}>
+                      <LinkifiedText text={comment.text} terms={activeTerms} />
+                    </p>
+                  </article>
                 ))}
-              </ul>
+              </div>
+
+              <ShowMoreButton
+                expanded={Boolean(showAllMap.comments)}
+                hiddenCount={displayComments.length - 6}
+                onToggle={() => toggleShowAll('comments')}
+              />
             </section>
           )}
 
-          {/* 6. Caveats (rose #E11D48) */}
-          {summary.caveats.length > 0 && (
-            <section
-              id="section-caveats"
-              aria-labelledby="heading-caveats"
-              style={nextStagger()}
-              className={`tw-section-reveal scroll-mt-[120px] rounded-xl border border-[#E11D48]/14 dark:border-[#E11D48]/20 border-l-[3px] border-l-[#E11D48] bg-[#E11D48]/[0.04] dark:bg-[#E11D48]/[0.05] ${sectionPadClass}`}
-            >
-              <div className="flex items-center gap-2.5 mb-3.5">
-                <span
-                  aria-hidden="true"
-                  className="w-7 h-7 rounded-lg bg-[#E11D48]/12 dark:bg-[#E11D48]/20 text-[#BE123C] dark:text-[#FB7185] flex items-center justify-center shrink-0"
-                >
-                  <AlertTriangle className="w-4 h-4" />
+          {/* Caveats */}
+          <section
+            id="section-caveats"
+            aria-labelledby="heading-caveats"
+            style={staggerStyle(6)}
+            className={`${revealClass} py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] flex flex-col gap-3`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="w-7 h-7 rounded-lg bg-[#E11D48]/14 dark:bg-[#FF5C7A]/18 text-[#BE123C] dark:text-[#FF5C7A] flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-4 h-4" aria-hidden="true" />
                 </span>
                 <h2
                   id="heading-caveats"
-                  className="text-[20px] font-bold tracking-[-0.015em] text-[#0F1419] dark:text-[#EFF3F6]"
+                  className="font-display text-[18px] font-bold text-[#0F1419] dark:text-[#F2F2F3]"
                 >
-                  Caveats
+                  {labels.caveats}
                 </h2>
               </div>
-              <ul className="space-y-2.5">
-                {summary.caveats.map((caveat, idx) => (
-                  <li key={idx} className="flex items-start gap-2.5">
-                    <span
-                      aria-hidden="true"
-                      className="w-1.5 h-1.5 rounded-full bg-[#E11D48] dark:bg-[#FB7185] shrink-0 mt-[13px]"
-                    />
-                    <span className={readingBodyClass}>
-                      <LinkifiedText text={caveat} terms={activeTerms} />
-                    </span>
+              <ExpandTileButton
+                title={labels.caveats}
+                onClick={() => setExpandedTile('caveats')}
+              />
+            </div>
+
+            {visibleCaveats.length > 0 ? (
+              <ul className="text-[15px] leading-relaxed text-[#1F2937] dark:text-[#C9CED6] flex flex-col gap-2 pl-5 list-disc max-w-[70ch]">
+                {visibleCaveats.map((caveat, idx) => (
+                  <li key={idx}>
+                    <LinkifiedText text={caveat} terms={activeTerms} />
                   </li>
                 ))}
               </ul>
-            </section>
-          )}
+            ) : (
+              <p className="text-[15px] text-[#4B5563] dark:text-[#8A8F98]">
+                No major caveats or missing context were flagged.
+              </p>
+            )}
 
-          {/* Secondary feature sections (preserved after core reading order) */}
+            <ShowMoreButton
+              expanded={Boolean(showAllMap.caveats)}
+              hiddenCount={summary.caveats.length - 5}
+              onToggle={() => toggleShowAll('caveats')}
+            />
+          </section>
+
+          {/* Muted utility & export action row */}
+          <div
+            data-no-print="true"
+            className="py-4 border-t border-[#E2E6EC] dark:border-white/[0.06] flex flex-wrap items-center gap-3.5 text-[13.5px] font-medium text-[#4B5563] dark:text-[#8A8F98]"
+          >
+            <button
+              type="button"
+              onClick={() => handleCopy('copy')}
+              className="inline-flex items-center gap-1.5 hover:text-[#0F1419] dark:hover:text-[#F2F2F3] transition-colors duration-150"
+            >
+              {copiedAction === 'copy' ? (
+                <>
+                  <Check className="w-4 h-4 text-[#16A34A] dark:text-[#3DDC84]" aria-hidden="true" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-4 h-4" aria-hidden="true" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadMd}
+              className="inline-flex items-center gap-1.5 hover:text-[#0F1419] dark:hover:text-[#F2F2F3] transition-colors duration-150"
+            >
+              <Download className="w-4 h-4" aria-hidden="true" />
+              <span>Download .md</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadJson}
+              className="inline-flex items-center gap-1.5 hover:text-[#0F1419] dark:hover:text-[#F2F2F3] transition-colors duration-150"
+            >
+              <FileJson className="w-4 h-4" aria-hidden="true" />
+              <span>.json</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 hover:text-[#0F1419] dark:hover:text-[#F2F2F3] transition-colors duration-150"
+            >
+              <Printer className="w-4 h-4" aria-hidden="true" />
+              <span>Print</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleCopy('share')}
+              className="inline-flex items-center gap-1.5 hover:text-[#0F1419] dark:hover:text-[#F2F2F3] transition-colors duration-150"
+            >
+              <Share2 className="w-4 h-4" aria-hidden="true" />
+              <span>{copiedAction === 'share' ? 'Ready' : 'Share'}</span>
+            </button>
+            {supportsSpeech && (
+              <button
+                type="button"
+                onClick={handleToggleSpeech}
+                aria-pressed={isSpeaking}
+                className={`inline-flex items-center gap-1.5 transition-colors duration-150 ${
+                  isSpeaking
+                    ? 'text-[#5B5BF0] dark:text-[#9696FF] font-semibold'
+                    : 'hover:text-[#0F1419] dark:hover:text-[#F2F2F3]'
+                }`}
+              >
+                {isSpeaking ? (
+                  <VolumeX className="w-4 h-4" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="w-4 h-4" aria-hidden="true" />
+                )}
+                <span>{isSpeaking ? 'Stop' : 'Listen'}</span>
+              </button>
+            )}
+            {onChangeNotes && (
+              <button
+                type="button"
+                onClick={() => setIsNotesOpen((prev) => !prev)}
+                aria-expanded={isNotesOpen}
+                className={`inline-flex items-center gap-1.5 transition-colors duration-150 ${
+                  isNotesOpen || notes.trim().length > 0
+                    ? 'text-[#5B5BF0] dark:text-[#9696FF] font-semibold'
+                    : 'hover:text-[#0F1419] dark:hover:text-[#F2F2F3]'
+                }`}
+              >
+                <NotebookPen className="w-4 h-4" aria-hidden="true" />
+                <span>Notes{notes.trim().length > 0 ? ' •' : ''}</span>
+              </button>
+            )}
+            {sourceText.trim().length > 0 && (
+              <button
+                type="button"
+                onClick={handleToggleExcerpts}
+                aria-expanded={isExcerptsOpen}
+                className={`inline-flex items-center gap-1.5 transition-colors duration-150 ${
+                  isExcerptsOpen
+                    ? 'text-[#5B5BF0] dark:text-[#9696FF] font-semibold'
+                    : 'hover:text-[#0F1419] dark:hover:text-[#F2F2F3]'
+                }`}
+              >
+                <FileSearch className="w-4 h-4" aria-hidden="true" />
+                <span>Excerpts</span>
+              </button>
+            )}
+          </div>
+
+          {/* Ask something about this thread */}
+          <section
+            data-no-print="true"
+            aria-labelledby="bento-ask-heading"
+            style={staggerStyle(7)}
+            className={`${revealClass} py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] flex flex-col gap-4`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <MessageSquare
+                  className="w-4 h-4 text-[#5B5BF0] dark:text-[#9696FF]"
+                  aria-hidden="true"
+                />
+                <h2
+                  id="bento-ask-heading"
+                  className="font-display text-[17px] font-semibold text-[#0F1419] dark:text-[#F2F2F3]"
+                >
+                  Ask something about this thread
+                </h2>
+              </div>
+              {followUps.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearFollowUps}
+                  className="text-[13px] font-medium text-[#4B5563] dark:text-[#8A8F98] hover:text-[#BE123C] dark:hover:text-[#FF5C7A] inline-flex items-center gap-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Clear</span>
+                </button>
+              )}
+            </div>
+
+            {suggestedQuestions.length > 0 && (
+              <div
+                aria-label="Suggested follow-up questions"
+                className="flex flex-wrap gap-2"
+              >
+                {suggestedQuestions.map((suggestion) => (
+                  <button
+                    key={suggestion}
+                    type="button"
+                    disabled={isFollowUpLoading}
+                    onClick={() => onAskFollowUp(suggestion)}
+                    className="min-h-[34px] px-3.5 py-1 rounded-full text-[13px] font-medium text-left border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F] text-[#374151] dark:text-[#C9CED6] hover:border-[#5B5BF0] hover:text-[#0F1419] dark:hover:text-[#F2F2F3] active:scale-[0.98] disabled:opacity-50 transition-[border-color,color,transform] duration-150"
+                  >
+                    {suggestion}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <form
+              onSubmit={handleFollowUpSubmit}
+              className="flex items-center gap-2 rounded-full border border-[#DCE2E7] dark:border-white/[0.1] bg-[#F8F9FB] dark:bg-[#1B1B1F] px-4 py-2"
+            >
+              <label htmlFor="followup-input" className="sr-only">
+                Ask something about this thread
+              </label>
+              <input
+                id="followup-input"
+                type="text"
+                value={questionInput}
+                onChange={(e) => setQuestionInput(e.target.value)}
+                placeholder={`Ask a follow-up grounded in this thread (${resultLanguage})…`}
+                className="w-full min-w-0 bg-transparent border-0 p-0 text-[14.5px] text-[#0F1419] dark:text-[#F2F2F3] placeholder:text-[#6B7280] dark:placeholder:text-[#8A8F98] focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={isFollowUpLoading || !questionInput.trim()}
+                aria-label="Send follow-up question"
+                className="w-8 h-8 rounded-full bg-[#0F1419] text-white dark:bg-[#F2F2F3] dark:text-[#0B0B0D] disabled:opacity-45 flex items-center justify-center shrink-0 hover:opacity-90 active:scale-[0.98] transition-[opacity,transform] duration-150"
+              >
+                <ArrowUp className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </form>
+
+            {isFollowUpLoading && (
+              <div className="space-y-2 rounded-2xl border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] p-4">
+                <div className="skeleton-pulse h-4 w-3/4 rounded bg-[#E5E9EF] dark:bg-[#2A2A32]" />
+                <div className="skeleton-pulse h-4 w-full rounded bg-[#E5E9EF] dark:bg-[#2A2A32]" />
+              </div>
+            )}
+
+            {followUpError && (
+              <div
+                role="alert"
+                className="rounded-2xl border border-[#E11D48]/30 bg-[#E11D48]/10 px-4 py-2.5 text-[14px] text-[#8F152D] dark:text-[#FF5C7A]"
+              >
+                {followUpError}
+              </div>
+            )}
+
+            {followUps.length > 0 && (
+              <div className="flex flex-col gap-4 pt-1">
+                {followUps.map((turn) => (
+                  <div
+                    key={turn.id}
+                    className="group border-l-2 border-[#DCE2E7] dark:border-white/[0.15] pl-4 flex flex-col gap-1.5"
+                  >
+                    <p className="text-[14.5px] font-semibold text-[#0F1419] dark:text-[#F2F2F3]">
+                      {turn.question}
+                    </p>
+                    <p className="font-reading text-[17px] leading-[1.6] text-[#1F2937] dark:text-[#C9CED6] max-w-[66ch] whitespace-pre-wrap">
+                      <LinkifiedText text={turn.answer} />
+                    </p>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px] text-[#4B5563] dark:text-[#8A8F98] tabular-nums">
+                      <span>
+                        via {turn.provider} · {formatRelativeTime(turn.createdAt)}
+                      </span>
+                      {onSearchWeb && (
+                        <button
+                          type="button"
+                          onClick={() => onSearchWeb(`${summary.title} ${turn.question}`)}
+                          className="font-medium hover:text-[#5B5BF0] dark:hover:text-[#9696FF] inline-flex items-center gap-1"
+                        >
+                          <Search className="w-3 h-3" aria-hidden="true" />
+                          <span>Search web</span>
+                        </button>
+                      )}
+                      <HoverGoogleSearchButton query={turn.question} label={turn.question} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Optional secondary tools preserved cleanly */}
           {actionItems.length > 0 && (
             <section
-              id="section-checklist"
-              aria-labelledby="heading-checklist"
-              style={nextStagger()}
-              className="tw-section-reveal pt-5 border-t border-[#E2E6EB] dark:border-[#242C34]"
+              aria-labelledby="bento-actions-heading"
+              className="py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] space-y-3"
             >
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <div className="flex items-center gap-2.5">
-                  <span
-                    aria-hidden="true"
-                    className="w-7 h-7 rounded-lg bg-[#5B5BF0]/12 dark:bg-[#5B5BF0]/20 text-[#4646D8] dark:text-[#9696FF] flex items-center justify-center shrink-0"
-                  >
-                    <CheckSquare className="w-4 h-4" />
-                  </span>
-                  <h2
-                    id="heading-checklist"
-                    className="text-[18px] font-bold text-[#0F1419] dark:text-[#EFF3F6]"
-                  >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <CheckSquare className="w-4 h-4 text-[#5B5BF0] dark:text-[#9696FF]" aria-hidden="true" />
+                  <h2 id="bento-actions-heading" className="font-display text-[17px] font-semibold">
                     Action checklist
                   </h2>
                 </div>
-                <span className="text-[13px] font-mono tabular-nums text-[#4B5563] dark:text-[#9BA6B2]">
-                  {checkedActions.filter((idx) => idx >= 0 && idx < actionItems.length).length} /{' '}
-                  {actionItems.length} done
+                <span className="text-[13px] font-mono tabular-nums text-[#4B5563] dark:text-[#8A8F98]">
+                  {checkedActions.length}/{actionItems.length}
                 </span>
               </div>
-              <ul className="space-y-2">
-                {actionItems.map((step, idx) => {
-                  const isChecked = checkedActions.includes(idx);
+              <ul className="space-y-1.5">
+                {actionItems.map((action, idx) => {
+                  const checked = checkedActions.includes(idx);
                   return (
                     <li key={idx}>
-                      <label className="min-h-[44px] flex items-start gap-3 rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#F7F8FA] dark:bg-[#0D1116] px-4 py-2.5 cursor-pointer hover:border-[#5B5BF0]/50 transition-colors duration-150">
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => onToggleAction?.(idx)}
-                          className="sr-only"
-                        />
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={checked}
+                        onClick={() => onToggleAction?.(idx)}
+                        className="w-full text-left flex items-start gap-2.5 rounded-xl px-2.5 py-2 hover:bg-[#F4F6F8] dark:hover:bg-[#1B1B1F]"
+                      >
+                        {checked ? (
+                          <CheckSquare className="w-4 h-4 text-[#5B5BF0] dark:text-[#9696FF] shrink-0 mt-1" aria-hidden="true" />
+                        ) : (
+                          <Square className="w-4 h-4 text-[#4B5563] dark:text-[#8A8F98] shrink-0 mt-1" aria-hidden="true" />
+                        )}
                         <span
-                          aria-hidden="true"
-                          className={`mt-1 shrink-0 ${
-                            isChecked
-                              ? 'text-[#16A34A] dark:text-[#4ADE80]'
-                              : 'text-[#4B5563] dark:text-[#9BA6B2]'
+                          className={`text-[15px] leading-relaxed ${
+                            checked
+                              ? 'line-through text-[#6B7280] dark:text-[#8A8F98]'
+                              : 'text-[#0F1419] dark:text-[#F2F2F3]'
                           }`}
                         >
-                          {isChecked ? (
-                            <CheckSquare className="w-4 h-4" />
-                          ) : (
-                            <Square className="w-4 h-4" />
-                          )}
+                          <LinkifiedText text={action} terms={activeTerms} />
                         </span>
-                        <span
-                          className={`font-reading text-[17.5px] leading-[1.6] transition-colors duration-150 ${
-                            isChecked
-                              ? 'line-through text-[#4B5563] dark:text-[#9BA6B2]'
-                              : 'text-[#0F1419] dark:text-[#EFF3F6]'
-                          }`}
-                        >
-                          <LinkifiedText text={step} terms={activeTerms} />
-                        </span>
-                      </label>
+                      </button>
                     </li>
                   );
                 })}
@@ -1420,34 +1975,20 @@ export function SummaryFeed({
             </section>
           )}
 
-          {/* Thread images gallery */}
+          {/* Highlight controls moved prominently above TL;DR */}
+
           {visibleImages.length > 0 && (
             <section
-              aria-labelledby="heading-images"
-              style={nextStagger()}
-              className="tw-section-reveal pt-5 border-t border-[#E2E6EB] dark:border-[#242C34]"
+              aria-labelledby="bento-images-heading"
+              className="py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] space-y-3"
             >
-              <div className="flex items-center gap-2 mb-3">
-                <ImageIcon
-                  className="w-4 h-4 text-[#4B5563] dark:text-[#9BA6B2]"
-                  aria-hidden="true"
-                />
-                <h2
-                  id="heading-images"
-                  className="text-[15px] font-bold text-[#0F1419] dark:text-[#EFF3F6]"
-                >
-                  Thread images ({visibleImages.length})
+              <div className="flex items-center gap-2">
+                <ImageIcon className="w-4 h-4 text-[#5B5BF0] dark:text-[#9696FF]" aria-hidden="true" />
+                <h2 id="bento-images-heading" className="font-display text-[17px] font-semibold">
+                  Thread photos ({visibleImages.length})
                 </h2>
               </div>
-              <div
-                className={`grid gap-2.5 ${
-                  visibleImages.length === 1
-                    ? 'grid-cols-1 max-w-[440px]'
-                    : visibleImages.length === 2
-                      ? 'grid-cols-1 sm:grid-cols-2'
-                      : 'grid-cols-2 sm:grid-cols-3'
-                }`}
-              >
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 {visibleImages.map((img, idx) => {
                   const safeImg = safeHttpUrl(img.url);
                   if (!safeImg) return null;
@@ -1456,8 +1997,7 @@ export function SummaryFeed({
                       key={img.url}
                       type="button"
                       onClick={() => setLightboxIndex(idx)}
-                      aria-label={`View image ${idx + 1}: ${img.alt}`}
-                      className="group relative overflow-hidden rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#F7F8FA] dark:bg-[#0D1116] aspect-video flex items-center justify-center min-h-[120px]"
+                      className="group overflow-hidden rounded-2xl border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] aspect-video"
                     >
                       <img
                         src={safeImg}
@@ -1469,14 +2009,8 @@ export function SummaryFeed({
                             prev.includes(img.url) ? prev : [...prev, img.url],
                           )
                         }
-                        className="w-full h-full object-cover"
+                        className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                       />
-                      <span
-                        aria-hidden="true"
-                        className="absolute bottom-2 right-2 w-8 h-8 rounded-lg bg-black/70 text-white flex items-center justify-center opacity-80 group-hover:opacity-100 transition-opacity duration-150"
-                      >
-                        <Maximize2 className="w-3.5 h-3.5" />
-                      </span>
                     </button>
                   );
                 })}
@@ -1484,764 +2018,347 @@ export function SummaryFeed({
             </section>
           )}
 
-          {/* Highlighted words + custom highlight word */}
-          {(highlightedWords.length > 0 || summary.tldr.length > 0) && (
+          {isNotesOpen && onChangeNotes && (
+            <section
+              aria-labelledby="bento-notes-heading"
+              className="py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  id="bento-notes-heading"
+                  htmlFor="thread-research-notes"
+                  className="font-display text-[17px] font-semibold"
+                >
+                  Research notes
+                </label>
+                <div className="flex items-center gap-3 text-[12.5px] text-[#4B5563] dark:text-[#8A8F98]">
+                  <span className="font-mono tabular-nums">
+                    {notes.length.toLocaleString('en-US')} chars · auto-saved
+                  </span>
+                  {notes.trim().length > 0 && (
+                    <button
+                      type="button"
+                      data-no-print="true"
+                      onClick={() => onChangeNotes('')}
+                      className="hover:text-[#BE123C] dark:hover:text-[#FF5C7A]"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+              <textarea
+                id="thread-research-notes"
+                rows={3}
+                value={notes}
+                onChange={(e) => onChangeNotes(e.target.value)}
+                placeholder="Write takeaways, price checks, or follow-up decisions."
+                className="w-full rounded-2xl border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F] px-4 py-3 text-[14.5px] leading-relaxed text-[#0F1419] dark:text-[#F2F2F3] placeholder:text-[#6B7280] dark:placeholder:text-[#8A8F98]"
+              />
+            </section>
+          )}
+
+          {isExcerptsOpen && sourceText.trim().length > 0 && (
             <section
               data-no-print="true"
-              aria-labelledby="heading-highlighted-words"
-              style={nextStagger()}
-              className="tw-section-reveal pt-5 border-t border-[#E2E6EB] dark:border-[#242C34]"
+              ref={excerptsSectionRef}
+              aria-labelledby="bento-excerpts-heading"
+              className="py-6 border-t border-[#E2E6EC] dark:border-white/[0.06] space-y-3"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-                <div className="flex items-center gap-2">
-                  <Highlighter
-                    className="w-4 h-4 text-[#5B5BF0] dark:text-[#9696FF]"
-                    aria-hidden="true"
-                  />
-                  <h2
-                    id="heading-highlighted-words"
-                    className="text-[15px] font-bold text-[#0F1419] dark:text-[#EFF3F6]"
-                  >
-                    Highlight keywords
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 id="bento-excerpts-heading" className="font-display text-[17px] font-semibold">
+                    Source explorer
                   </h2>
+                  <p className="text-[12.5px] text-[#4B5563] dark:text-[#8A8F98] tabular-nums">
+                    {excerptsTab === 'top'
+                      ? `Top ${Math.min(20, scoredComments.length)} highest-scored comments`
+                      : trimmedExcerptQuery
+                        ? `${matchingSnippets.length} matching passages`
+                        : 'Showing opening lines from the thread'}
+                  </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <label htmlFor="custom-highlight-input" className="sr-only">
-                    Highlight a custom word
-                  </label>
-                  <div className="relative flex items-center">
-                    <input
-                      id="custom-highlight-input"
-                      type="text"
-                      value={customHighlightInput}
-                      onChange={(e) => setCustomHighlightInput(e.target.value)}
-                      placeholder="Highlight word…"
-                      className="w-36 sm:w-44 min-h-[34px] pl-3 pr-7 rounded-lg text-[13px] border border-[#D4DBE2] dark:border-[#2C3642] bg-[#F7F8FA] dark:bg-[#0D1116] text-[#0F1419] dark:text-[#EFF3F6] placeholder:text-[#4B5563] dark:placeholder:text-[#9BA6B2]"
-                    />
-                    {customHighlightInput && (
-                      <button
-                        type="button"
-                        onClick={() => setCustomHighlightInput('')}
-                        aria-label="Clear custom highlight"
-                        className="absolute right-1.5 w-6 h-6 rounded flex items-center justify-center text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]"
-                      >
-                        <X className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
-                  {highlightedWords.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setHighlightAll((prev) => !prev);
-                        if (!highlightAll) {
-                          setActiveHighlightWord(null);
-                        }
-                      }}
-                      aria-pressed={highlightAll}
-                      className={`min-h-[34px] px-2.5 rounded-lg text-[13px] font-medium transition-colors duration-150 whitespace-nowrap ${
-                        highlightAll
-                          ? 'bg-[#5B5BF0]/14 text-[#4646D8] dark:text-[#9696FF]'
-                          : 'text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
-                      }`}
+                  {scoredComments.length >= 2 && (
+                    <div
+                      role="tablist"
+                      aria-label="Source explorer mode"
+                      className="inline-flex rounded-full p-0.5 border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F]"
                     >
-                      {highlightAll ? 'Clear all' : 'Highlight all'}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {highlightedWords.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {highlightedWords.map((word) => {
-                    const isActive = highlightAll || activeHighlightWord === word;
-                    return (
                       <button
-                        key={word}
                         type="button"
-                        aria-pressed={isActive}
-                        onClick={() => {
-                          setHighlightAll(false);
-                          const nextWord = activeHighlightWord === word ? null : word;
-                          setActiveHighlightWord(nextWord);
-                          if (nextWord && isExcerptsOpen) {
-                            setExcerptQuery(nextWord);
-                          }
-                        }}
-                        className={`min-h-[34px] px-3 rounded-lg text-[13px] font-medium transition-colors duration-150 ${
-                          isActive
-                            ? 'bg-[#5B5BF0]/14 border border-[#5B5BF0]/50 text-[#4646D8] dark:text-[#C7C7FF]'
-                            : 'bg-[#F7F8FA] dark:bg-[#0D1116] border border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] hover:border-[#5B5BF0]/40'
+                        role="tab"
+                        aria-selected={excerptsTab === 'search'}
+                        onClick={() => setExcerptsTab('search')}
+                        className={`min-h-[30px] px-3 rounded-full text-[12.5px] font-medium ${
+                          excerptsTab === 'search'
+                            ? 'bg-[#5B5BF0] text-white'
+                            : 'text-[#4B5563] dark:text-[#8A8F98]'
                         }`}
                       >
-                        {word}
+                        Search text
                       </button>
-                    );
-                  })}
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={excerptsTab === 'top'}
+                        onClick={() => setExcerptsTab('top')}
+                        className={`min-h-[30px] px-3 rounded-full text-[12.5px] font-medium ${
+                          excerptsTab === 'top'
+                            ? 'bg-[#5B5BF0] text-white'
+                            : 'text-[#4B5563] dark:text-[#8A8F98]'
+                        }`}
+                      >
+                        Top voted
+                      </button>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleToggleExcerpts}
+                    className="min-h-[30px] px-2.5 rounded-full text-[12.5px] text-[#4B5563] dark:text-[#8A8F98] hover:text-[#0F1419] dark:hover:text-[#F2F2F3] inline-flex items-center gap-1"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Close</span>
+                  </button>
                 </div>
-              )}
+              </div>
 
-              {(activeHighlightWord || customHighlight.length >= 2) && (
-                <div className="group mt-2.5 flex flex-wrap items-center gap-3 text-[13px]">
-                  {sourceText.trim().length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const target =
-                          customHighlight.length >= 2 ? customHighlight : activeHighlightWord!;
-                        setIsExcerptsOpen(true);
-                        setExcerptsTab('search');
-                        setExcerptQuery(target);
-                        window.setTimeout(() => {
-                          excerptsSectionRef.current?.scrollIntoView({ block: 'nearest' });
-                        }, 0);
+              {excerptsTab === 'search' && (
+                <div className="relative flex items-center gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <Search
+                      aria-hidden="true"
+                      className="w-4 h-4 text-[#4B5563] dark:text-[#8A8F98] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    />
+                    <label htmlFor="source-excerpts-search" className="sr-only">
+                      Search words in source text
+                    </label>
+                    <input
+                      id="source-excerpts-search"
+                      type="search"
+                      value={excerptQuery}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        setExcerptQuery(nextVal);
+                        if (selectedMention && nextVal !== selectedMention) {
+                          onSelectMention(null);
+                        }
                       }}
-                      className="font-medium text-[#4646D8] dark:text-[#9696FF] hover:underline underline-offset-2"
-                    >
-                      Find “{customHighlight.length >= 2 ? customHighlight : activeHighlightWord}” in source
-                    </button>
-                  )}
-                  {onSearchWeb && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onSearchWeb(
-                          customHighlight.length >= 2 ? customHighlight : activeHighlightWord!,
-                        )
-                      }
-                      className="font-medium text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] inline-flex items-center gap-1 transition-colors duration-150"
-                    >
-                      <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Search web</span>
-                    </button>
-                  )}
-                  <HoverGoogleSearchButton
-                    query={customHighlight.length >= 2 ? customHighlight : activeHighlightWord!}
-                    label={customHighlight.length >= 2 ? customHighlight : activeHighlightWord!}
-                  />
+                      placeholder="Search words in source text…"
+                      className="w-full min-h-[38px] pl-10 pr-4 rounded-full text-[13.5px] border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F] text-[#0F1419] dark:text-[#F2F2F3]"
+                    />
+                  </div>
                 </div>
               )}
-            </section>
-          )}
 
-          {/* Friendly domain chips for Sources & extracted links */}
-          <section
-            id="section-sources"
-            aria-labelledby="heading-sources"
-            style={nextStagger()}
-            className="tw-section-reveal pt-5 border-t border-[#E2E6EB] dark:border-[#242C34]"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <div className="flex items-center gap-2">
-                <Link2
-                  className="w-4 h-4 text-[#5B5BF0] dark:text-[#9696FF]"
-                  aria-hidden="true"
-                />
-                <h2
-                  id="heading-sources"
-                  className="text-[15px] font-bold text-[#0F1419] dark:text-[#EFF3F6]"
-                >
-                  Sources &amp; links
-                </h2>
-              </div>
-              {onSearchWeb && (
-                <button
-                  data-no-print="true"
-                  type="button"
-                  onClick={() => onSearchWeb(summary.title)}
-                  className="text-[13px] font-medium text-[#4646D8] dark:text-[#9696FF] hover:underline underline-offset-2 inline-flex items-center gap-1 transition-colors duration-150 whitespace-nowrap"
-                >
-                  <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Search deeper in Threadwise</span>
-                </button>
-              )}
-            </div>
-
-            {safeOriginalUrl || extractedLinks.length > 0 ? (
-              <ul className="space-y-2">
-                {safeOriginalUrl && (
-                  <li className="group flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#F7F8FA]/70 dark:bg-[#0D1116]/70 px-3.5 py-2.5">
-                    <div className="min-w-0 flex items-center flex-wrap gap-2">
-                      <DomainLinkChip
-                        href={safeOriginalUrl}
-                        label={formatDisplayDomain(safeOriginalUrl)}
-                      />
-                      <span className="text-[13px] text-[#4B5563] dark:text-[#9BA6B2]">
-                        Original thread
-                        {sourceLabel && sourceLabel !== formatDisplayDomain(safeOriginalUrl)
-                          ? ` · ${sourceLabel}`
-                          : ''}
-                      </span>
-                    </div>
-                    <div data-no-print="true" className="flex items-center gap-1.5 shrink-0">
-                      {onToggleBookmark && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onToggleBookmark({
-                              title: summary.title,
-                              url: safeOriginalUrl,
-                              domain: formatDisplayDomain(safeOriginalUrl),
-                              snippet: summary.tldr,
-                              sourceKind: 'thread',
-                              isDirect: true,
-                            })
-                          }
-                          className={`min-h-[32px] px-2.5 rounded-lg border text-[13px] font-medium inline-flex items-center gap-1 transition-colors duration-150 whitespace-nowrap ${
-                            isOriginalBookmarked
-                              ? 'border-[#5B5BF0]/45 text-[#4646D8] dark:text-[#9696FF] bg-[#5B5BF0]/10'
-                              : 'border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
-                          }`}
-                        >
-                          {isOriginalBookmarked ? (
-                            <BookmarkCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                          ) : (
-                            <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                          <span>{isOriginalBookmarked ? 'Saved' : 'Save'}</span>
-                        </button>
-                      )}
-                      <HoverGoogleSearchButton
-                        query={safeOriginalUrl}
-                        label={formatDisplayDomain(safeOriginalUrl)}
-                      />
-                    </div>
-                  </li>
-                )}
-
-                {extractedLinks.map((link) => {
-                  const isSaved = bookmarkedUrls.has(link.url);
-                  return (
-                    <li
-                      key={link.url}
-                      className="group flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#F7F8FA]/70 dark:bg-[#0D1116]/70 px-3.5 py-2"
-                    >
-                      <div className="min-w-0 flex items-center gap-2">
-                        <DomainLinkChip
-                          href={link.url}
-                          label={link.domain}
-                          isDiscussion={link.isDiscussion}
-                        />
-                      </div>
-                      <div data-no-print="true" className="flex items-center gap-1.5 shrink-0">
-                        {onSummarizeUrl && (
-                          <button
-                            type="button"
-                            onClick={() => onSummarizeUrl(link.url)}
-                            className="min-h-[32px] px-2.5 rounded-lg border border-[#D4DBE2] dark:border-[#2C3642] bg-[#FFFFFF] dark:bg-[#14191F] text-[#0F1419] dark:text-[#EFF3F6] hover:border-[#5B5BF0]/55 text-[13px] font-medium transition-colors duration-150 whitespace-nowrap"
-                          >
-                            Summarize
-                          </button>
-                        )}
-                        {onToggleBookmark && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onToggleBookmark({
-                                title: link.domain,
-                                url: link.url,
-                                domain: link.domain,
-                                snippet: `Referenced in: ${summary.title}`,
-                                sourceKind: 'extracted',
-                                isDirect: true,
-                              })
-                            }
-                            aria-label={isSaved ? 'Remove bookmark' : 'Save bookmark'}
-                            className={`min-h-[32px] px-2 rounded-lg border text-[13px] font-medium inline-flex items-center justify-center transition-colors duration-150 ${
-                              isSaved
-                                ? 'border-[#5B5BF0]/45 text-[#4646D8] dark:text-[#9696FF] bg-[#5B5BF0]/10'
-                                : 'border-[#D4DBE2] dark:border-[#2C3642] text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
-                            }`}
-                          >
-                            {isSaved ? (
-                              <BookmarkCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                            ) : (
-                              <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
-                            )}
-                          </button>
-                        )}
-                        <HoverGoogleSearchButton query={link.url} label={link.domain} />
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            ) : (
-              <p className="text-[13.5px] text-[#4B5563] dark:text-[#9BA6B2]">
-                No URLs appeared inside this pasted thread.{' '}
-                <a
-                  href={topicGoogleUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-[#4646D8] dark:text-[#9696FF] hover:underline underline-offset-2 font-medium"
-                >
-                  Search this topic
-                </a>{' '}
-                {onSearchWeb ? 'or search deeper in Threadwise above ' : ''}
-                to explore matching discussions.
-              </p>
-            )}
-          </section>
-        </div>
-
-        {/* Action toolbar */}
-        <div
-          data-no-print="true"
-          className="mt-6 pt-4 border-t border-[#E2E6EB] dark:border-[#242C34] flex flex-wrap items-center gap-2"
-        >
-          <button
-            type="button"
-            onClick={() => handleCopy('copy')}
-            className="min-h-[40px] px-3 rounded-lg text-[13px] font-medium bg-[#F7F8FA] dark:bg-[#0D1116] border border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] hover:border-[#5B5BF0]/45 transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            {copiedAction === 'copy' ? (
-              <>
-                <Check className="w-4 h-4 text-[#16A34A] dark:text-[#4ADE80]" aria-hidden="true" />
-                <span>Copied</span>
-              </>
-            ) : (
-              <>
-                <Copy className="w-4 h-4" aria-hidden="true" />
-                <span>Copy</span>
-              </>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={handleDownloadMd}
-            className="min-h-[40px] px-3 rounded-lg text-[13px] font-medium bg-[#F7F8FA] dark:bg-[#0D1116] border border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] hover:border-[#5B5BF0]/45 transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <Download className="w-4 h-4" aria-hidden="true" />
-            <span>.md</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleDownloadJson}
-            className="min-h-[40px] px-3 rounded-lg text-[13px] font-medium bg-[#F7F8FA] dark:bg-[#0D1116] border border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] hover:border-[#5B5BF0]/45 transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <FileJson className="w-4 h-4" aria-hidden="true" />
-            <span>.json</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="min-h-[40px] px-3 rounded-lg text-[13px] font-medium bg-[#F7F8FA] dark:bg-[#0D1116] border border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] hover:border-[#5B5BF0]/45 transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <Printer className="w-4 h-4" aria-hidden="true" />
-            <span>Print</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleCopy('share')}
-            className="min-h-[40px] px-3 rounded-lg text-[13px] font-medium bg-[#F7F8FA] dark:bg-[#0D1116] border border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] hover:border-[#5B5BF0]/45 transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            {copiedAction === 'share' ? (
-              <>
-                <Check className="w-4 h-4 text-[#16A34A] dark:text-[#4ADE80]" aria-hidden="true" />
-                <span>Ready to share</span>
-              </>
-            ) : (
-              <>
-                <Share2 className="w-4 h-4" aria-hidden="true" />
-                <span>Share</span>
-              </>
-            )}
-          </button>
-
-          {supportsSpeech && (
-            <button
-              type="button"
-              onClick={handleToggleSpeech}
-              aria-pressed={isSpeaking}
-              className={`min-h-[40px] px-3 rounded-lg text-[13px] font-medium transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap border ${
-                isSpeaking
-                  ? 'bg-[#5B5BF0]/12 border-[#5B5BF0]/45 text-[#4646D8] dark:text-[#9696FF]'
-                  : 'bg-[#F7F8FA] dark:bg-[#0D1116] border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] hover:border-[#5B5BF0]/45'
-              }`}
-            >
-              {isSpeaking ? (
-                <>
-                  <VolumeX className="w-4 h-4" aria-hidden="true" />
-                  <span>Stop audio</span>
-                </>
-              ) : (
-                <>
-                  <Volume2 className="w-4 h-4" aria-hidden="true" />
-                  <span>Read aloud</span>
-                </>
-              )}
-            </button>
-          )}
-
-          {onChangeNotes && (
-            <button
-              type="button"
-              onClick={() => setIsNotesOpen((prev) => !prev)}
-              aria-expanded={isNotesOpen}
-              className={`min-h-[40px] px-3 rounded-lg text-[13px] font-medium transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap border ${
-                isNotesOpen || notes.trim().length > 0
-                  ? 'bg-[#5B5BF0]/12 border-[#5B5BF0]/45 text-[#4646D8] dark:text-[#9696FF]'
-                  : 'bg-[#F7F8FA] dark:bg-[#0D1116] border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] hover:border-[#5B5BF0]/45'
-              }`}
-            >
-              <NotebookPen className="w-4 h-4" aria-hidden="true" />
-              <span>Notes{notes.trim().length > 0 ? ' •' : ''}</span>
-            </button>
-          )}
-
-          {onSearchWeb && (
-            <button
-              type="button"
-              onClick={() => onSearchWeb(summary.title)}
-              className="min-h-[40px] px-3 rounded-lg text-[13px] font-medium bg-[#F7F8FA] dark:bg-[#0D1116] border border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:border-[#5B5BF0]/45 hover:text-[#0F1419] dark:hover:text-[#EFF3F6] transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Search className="w-4 h-4" aria-hidden="true" />
-              <span>Search deeper</span>
-            </button>
-          )}
-
-          {sourceText.trim().length > 0 && (
-            <button
-              type="button"
-              onClick={handleToggleExcerpts}
-              aria-expanded={isExcerptsOpen}
-              className={`min-h-[40px] px-3 rounded-lg text-[13px] font-medium transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap border ${
-                isExcerptsOpen
-                  ? 'bg-[#5B5BF0]/12 border-[#5B5BF0]/45 text-[#4646D8] dark:text-[#9696FF]'
-                  : 'bg-[#F7F8FA] dark:bg-[#0D1116] border-[#D4DBE2] dark:border-[#2C3642] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] hover:border-[#5B5BF0]/45'
-              }`}
-            >
-              <FileSearch className="w-4 h-4" aria-hidden="true" />
-              <span>Source excerpts</span>
-            </button>
-          )}
-        </div>
-
-        {/* Personal auto-saving research notes */}
-        {isNotesOpen && onChangeNotes && (
-          <div className="mt-4 pt-4 border-t border-[#E2E6EB] dark:border-[#242C34] space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="thread-research-notes"
-                className="text-[14px] font-semibold text-[#0F1419] dark:text-[#EFF3F6]"
-              >
-                Research notes
-              </label>
-              <div className="flex items-center gap-3 text-[13px] text-[#4B5563] dark:text-[#9BA6B2]">
-                <span className="font-mono tabular-nums">
-                  {notes.length.toLocaleString('en-US')} chars · auto-saved
-                </span>
-                {notes.trim().length > 0 && (
-                  <button
-                    type="button"
-                    data-no-print="true"
-                    onClick={() => onChangeNotes('')}
-                    className="hover:text-[#BE123C] dark:hover:text-[#FDA4AF] font-medium transition-colors duration-150"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-            </div>
-            <textarea
-              id="thread-research-notes"
-              rows={3}
-              value={notes}
-              onChange={(e) => onChangeNotes(e.target.value)}
-              placeholder="Write takeaways, price checks, or follow-up decisions. Included when you copy or download .md/.json."
-              className="w-full rounded-xl border border-[#D4DBE2] dark:border-[#2C3642] bg-[#F7F8FA] dark:bg-[#0D1116] px-3.5 py-2.5 text-[14px] leading-relaxed text-[#0F1419] dark:text-[#EFF3F6] placeholder:text-[#4B5563] dark:placeholder:text-[#9BA6B2] resize-y"
-            />
-          </div>
-        )}
-
-        {/* Inline searchable source excerpts & top-voted comments explorer */}
-        {isExcerptsOpen && sourceText.trim().length > 0 && (
-          <div
-            data-no-print="true"
-            ref={excerptsSectionRef}
-            className="mt-4 pt-4 border-t border-[#E2E6EB] dark:border-[#242C34] space-y-3"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-[15px] font-bold text-[#0F1419] dark:text-[#EFF3F6]">
-                  Source explorer
-                </h2>
-                <p className="text-[13px] text-[#4B5563] dark:text-[#9BA6B2] tabular-nums">
-                  {excerptsTab === 'top'
-                    ? `Top ${Math.min(20, scoredComments.length)} highest-scored comments`
-                    : trimmedExcerptQuery
-                      ? `${matchingSnippets.length} matching ${
-                          matchingSnippets.length === 1 ? 'passage' : 'passages'
-                        }`
-                      : 'Showing opening lines from the thread'}
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                {scoredComments.length >= 2 && (
-                  <div
-                    role="tablist"
-                    aria-label="Source explorer mode"
-                    className="inline-flex rounded-lg p-0.5 border border-[#D4DBE2] dark:border-[#2C3642] bg-[#F7F8FA] dark:bg-[#0D1116]"
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={excerptsTab === 'search'}
-                      onClick={() => setExcerptsTab('search')}
-                      className={`min-h-[34px] px-3 rounded-md text-[13px] font-medium transition-colors duration-150 whitespace-nowrap ${
-                        excerptsTab === 'search'
-                          ? 'bg-[#5B5BF0] text-white'
-                          : 'text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
-                      }`}
-                    >
-                      Search text
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={excerptsTab === 'top'}
-                      onClick={() => setExcerptsTab('top')}
-                      className={`min-h-[34px] px-3 rounded-md text-[13px] font-medium transition-colors duration-150 whitespace-nowrap ${
-                        excerptsTab === 'top'
-                          ? 'bg-[#5B5BF0] text-white'
-                          : 'text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
-                      }`}
-                    >
-                      Top voted
-                    </button>
-                  </div>
-                )}
-                <button
-                  type="button"
-                  onClick={handleToggleExcerpts}
-                  aria-label="Close source excerpts"
-                  className="min-h-[34px] px-2.5 rounded-lg text-[13px] font-medium text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] inline-flex items-center gap-1 transition-colors duration-150"
-                >
-                  <X className="w-4 h-4" aria-hidden="true" />
-                  <span>Close</span>
-                </button>
-              </div>
-            </div>
-
-            {excerptsTab === 'search' && (
-              <div className="relative flex items-center gap-2">
-                <div className="relative flex-1 min-w-0">
-                  <Search
-                    aria-hidden="true"
-                    className="w-4 h-4 text-[#4B5563] dark:text-[#9BA6B2] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  />
-                  <label htmlFor="source-excerpts-search" className="sr-only">
-                    Search words in source text
-                  </label>
-                  <input
-                    id="source-excerpts-search"
-                    type="search"
-                    value={excerptQuery}
-                    onChange={(e) => {
-                      const nextVal = e.target.value;
-                      setExcerptQuery(nextVal);
-                      if (selectedMention && nextVal !== selectedMention) {
-                        onSelectMention(null);
-                      }
-                    }}
-                    placeholder="Search words in source text…"
-                    className="w-full min-h-[40px] pl-10 pr-4 rounded-xl text-[14px] border border-[#D4DBE2] dark:border-[#2C3642] bg-[#F7F8FA] dark:bg-[#0D1116] text-[#0F1419] dark:text-[#EFF3F6] placeholder:text-[#4B5563] dark:placeholder:text-[#9BA6B2]"
-                  />
-                </div>
-                {excerptQuery && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setExcerptQuery('');
-                      onSelectMention(null);
-                    }}
-                    className="min-h-[40px] px-3 rounded-xl text-[13px] font-medium bg-[#E9EDF1] dark:bg-[#20272F] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] shrink-0 transition-colors duration-150"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-            )}
-
-            <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
-              {excerptsTab === 'top' ? (
-                scoredComments.slice(0, 20).map((comment) => (
-                  <div
-                    key={comment.id}
-                    className="rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#F7F8FA] dark:bg-[#0D1116] p-3.5 text-[14px] leading-relaxed text-[#27303A] dark:text-[#CBD5DF]"
-                  >
-                    <div className="flex items-center gap-2 text-[13px] font-mono tabular-nums text-[#4B5563] dark:text-[#9BA6B2] mb-1">
-                      <span className="font-semibold text-[#4646D8] dark:text-[#9696FF]">
-                        {comment.score !== null && comment.score > 0
-                          ? `+${comment.score}`
-                          : comment.score}{' '}
-                        pts
-                      </span>
-                      {comment.author && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>{comment.author}</span>
-                        </>
-                      )}
-                    </div>
-                    <p className="break-words">
-                      <LinkifiedText text={comment.text} terms={activeTerms} />
-                    </p>
-                  </div>
-                ))
-              ) : trimmedExcerptQuery ? (
-                matchingSnippets.length > 0 ? (
-                  matchingSnippets.map((snippet) => (
+              <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                {excerptsTab === 'top' ? (
+                  scoredComments.slice(0, 20).map((comment) => (
                     <div
-                      key={snippet.id}
-                      className="rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#F7F8FA] dark:bg-[#0D1116] p-3.5 text-[14px] leading-relaxed text-[#27303A] dark:text-[#CBD5DF] break-words"
+                      key={comment.id}
+                      className="rounded-2xl border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] p-3.5 text-[14px] leading-relaxed text-[#1F2937] dark:text-[#C9CED6]"
                     >
-                      <LinkifiedText text={snippet.before} />
-                      <mark className="rounded px-0.5 bg-[#5B5BF0]/22 dark:bg-[#5B5BF0]/35 text-[#0F1419] dark:text-[#FFFFFF] font-semibold">
-                        {snippet.match}
-                      </mark>
-                      <LinkifiedText text={snippet.after} />
+                      <div className="flex items-center gap-2 text-[12.5px] font-mono tabular-nums text-[#4B5563] dark:text-[#8A8F98] mb-1">
+                        <span className="font-semibold text-[#5B5BF0] dark:text-[#9696FF]">
+                          {comment.score !== null && comment.score > 0
+                            ? `+${comment.score}`
+                            : comment.score}{' '}
+                          pts
+                        </span>
+                        {comment.author && <span>· {comment.author}</span>}
+                      </div>
+                      <p className="break-words">
+                        <LinkifiedText text={comment.text} terms={activeTerms} />
+                      </p>
                     </div>
                   ))
+                ) : trimmedExcerptQuery ? (
+                  matchingSnippets.length > 0 ? (
+                    matchingSnippets.map((snippet) => (
+                      <div
+                        key={snippet.id}
+                        className="rounded-2xl border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] p-3.5 text-[14px] leading-relaxed text-[#1F2937] dark:text-[#C9CED6] break-words"
+                      >
+                        <LinkifiedText text={snippet.before} />
+                        <mark className="rounded px-0.5 bg-[#5B5BF0]/25 text-[#0F1419] dark:text-[#F2F2F3] font-semibold">
+                          {snippet.match}
+                        </mark>
+                        <LinkifiedText text={snippet.after} />
+                      </div>
+                    ))
+                  ) : (
+                    <p className="text-[14px] text-[#4B5563] dark:text-[#8A8F98] py-2">
+                      No passages matched “{trimmedExcerptQuery}”.
+                    </p>
+                  )
                 ) : (
-                  <p className="text-[14px] text-[#4B5563] dark:text-[#9BA6B2] py-2">
-                    No passages matched “{trimmedExcerptQuery}”.
-                  </p>
-                )
-              ) : (
-                previewLines.map((line, idx) => (
-                  <div
-                    key={idx}
-                    className="rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#F7F8FA] dark:bg-[#0D1116] p-3.5 text-[14px] leading-relaxed text-[#27303A] dark:text-[#CBD5DF] break-words"
-                  >
-                    <LinkifiedText text={line} />
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        )}
-      </article>
-
-      {/* Follow-up questions */}
-      <section
-        data-no-print="true"
-        aria-label="Follow-up questions"
-        style={nextStagger()}
-        className="tw-section-reveal rounded-2xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF] dark:bg-[#14191F] p-5 sm:p-6"
-      >
-        <div className="flex items-center justify-between gap-2 mb-3">
-          <h2 className="text-[16px] font-bold text-[#0F1419] dark:text-[#EFF3F6]">
-            Ask about this thread
-          </h2>
-          {followUps.length > 0 && (
-            <button
-              type="button"
-              onClick={onClearFollowUps}
-              className="min-h-[36px] px-2.5 rounded-lg text-[13px] font-medium text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#BE123C] dark:hover:text-[#FDA4AF] inline-flex items-center gap-1.5 transition-colors duration-150"
-            >
-              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Clear</span>
-            </button>
-          )}
-        </div>
-
-        {suggestedQuestions.length > 0 && (
-          <div
-            aria-label="Suggested follow-up questions"
-            className="flex flex-wrap gap-2 mb-3"
-          >
-            {suggestedQuestions.map((suggestion) => (
-              <button
-                key={suggestion}
-                type="button"
-                disabled={isFollowUpLoading}
-                onClick={() => onAskFollowUp(suggestion)}
-                className="min-h-[36px] px-3 py-1.5 rounded-lg text-[13px] font-medium text-left border border-[#D4DBE2] dark:border-[#2C3642] bg-[#F7F8FA] dark:bg-[#0D1116] text-[#374151] dark:text-[#CBD5DF] hover:border-[#5B5BF0]/55 hover:text-[#0F1419] dark:hover:text-[#EFF3F6] disabled:opacity-50 transition-colors duration-150"
-              >
-                {suggestion}
-              </button>
-            ))}
-          </div>
-        )}
-
-        <form onSubmit={handleFollowUpSubmit} className="flex items-center gap-2">
-          <label htmlFor="followup-input" className="sr-only">
-            Ask something about this thread
-          </label>
-          <input
-            id="followup-input"
-            type="text"
-            value={questionInput}
-            onChange={(e) => setQuestionInput(e.target.value)}
-            placeholder="Ask a follow-up grounded in this thread…"
-            className="flex-1 min-w-0 min-h-[42px] px-3.5 rounded-xl text-[14px] border border-[#D4DBE2] dark:border-[#2C3642] bg-[#F7F8FA] dark:bg-[#0D1116] text-[#0F1419] dark:text-[#EFF3F6] placeholder:text-[#4B5563] dark:placeholder:text-[#9BA6B2]"
-          />
-          <button
-            type="submit"
-            disabled={isFollowUpLoading || !questionInput.trim()}
-            aria-label="Send follow-up question"
-            className="min-h-[42px] px-4 rounded-xl text-[14px] font-semibold bg-[#5B5BF0] text-white hover:bg-[#4949DC] disabled:opacity-50 transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <Send className="w-4 h-4" aria-hidden="true" />
-            <span>{isFollowUpLoading ? 'Asking…' : 'Ask'}</span>
-          </button>
-        </form>
-
-        {isFollowUpLoading && (
-          <div className="mt-4 space-y-2 rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#F7F8FA] dark:bg-[#0D1116] p-4">
-            <div className="skeleton-pulse h-4 w-3/4 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="skeleton-pulse h-4 w-full rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-            <div className="skeleton-pulse h-4 w-2/3 rounded bg-[#E4E9EE] dark:bg-[#222B35]" />
-          </div>
-        )}
-
-        {followUpError && (
-          <div
-            role="alert"
-            className="mt-3 rounded-xl border border-[#E11D48]/30 bg-[#E11D48]/8 px-4 py-2.5 text-[14px] text-[#8F152D] dark:text-[#FFD6DE]"
-          >
-            {followUpError}
-          </div>
-        )}
-
-        {followUps.length > 0 && (
-          <div className="mt-4 divide-y divide-[#E2E6EB] dark:divide-[#242C34]">
-            {followUps.map((turn) => (
-              <div key={turn.id} className="group py-4 first:pt-1 last:pb-0 space-y-1.5">
-                <p className="text-[15px] font-semibold text-[#0F1419] dark:text-[#EFF3F6]">
-                  {turn.question}
-                </p>
-                <p className="font-reading text-[18px] leading-[1.65] text-[#27303A] dark:text-[#D5DEE6] whitespace-pre-wrap">
-                  <LinkifiedText text={turn.answer} />
-                </p>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-[#4B5563] dark:text-[#9BA6B2] tabular-nums">
-                  <span>
-                    via {turn.provider} · {formatRelativeTime(turn.createdAt)}
-                  </span>
-                  {onSearchWeb && (
-                    <button
-                      type="button"
-                      onClick={() => onSearchWeb(`${summary.title} ${turn.question}`)}
-                      className="font-medium text-[#374151] dark:text-[#CBD5DF] hover:text-[#4646D8] dark:hover:text-[#9696FF] inline-flex items-center gap-1 transition-colors duration-150"
+                  previewLines.map((line, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-2xl border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] p-3.5 text-[14px] leading-relaxed text-[#1F2937] dark:text-[#C9CED6] break-words"
                     >
-                      <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Search this on web</span>
-                    </button>
-                  )}
-                  <HoverGoogleSearchButton query={turn.question} label={turn.question} />
-                </div>
+                      <LinkifiedText text={line} />
+                    </div>
+                  ))
+                )}
               </div>
-            ))}
-          </div>
-        )}
-      </section>
+            </section>
+          )}
+        </main>
 
-      {/* Image lightbox modal */}
+        {/* RIGHT RAIL: 316px Bento Tiles matching screenshot */}
+        <aside className="flex flex-col gap-5">
+          {/* Tile 1: Agreement with hatched bars */}
+          <div style={staggerStyle(2)} className={revealClass}>
+            <AgreementMeterTile
+              agreementLevel={summary.agreement_level}
+              bars={agreementBars}
+              active
+              reducedMotion={reducedMotion || isRestoredFromHistory}
+              headerAction={
+                <ExpandTileButton
+                  title="Agreement"
+                  onClick={() => setExpandedTile('agreement')}
+                />
+              }
+            />
+          </div>
+
+          {/* Tile 2: Mentioned in thread */}
+          <div style={staggerStyle(3)} className={revealClass}>
+            <MentionedInThreadTile
+              heading={labels.mentionedInThread}
+              items={visibleMentions}
+              selectedMention={selectedMention}
+              onSelectMention={onSelectMention}
+              active
+              animateStagger={shouldChoreograph}
+              reducedMotion={reducedMotion || isRestoredFromHistory}
+              showSearchHover
+              headerAction={
+                <ExpandTileButton
+                  title={labels.mentionedInThread}
+                  onClick={() => setExpandedTile('mentioned')}
+                />
+              }
+              footerAction={
+                <ShowMoreButton
+                  expanded={Boolean(showAllMap.mentioned)}
+                  hiddenCount={sortedMentions.length - 4}
+                  onToggle={() => toggleShowAll('mentioned')}
+                />
+              }
+            />
+          </div>
+
+          {/* Tile 3: Thread stats with circular dot-matrix + Source/Actions */}
+          <div style={staggerStyle(4)} className={revealClass}>
+            <ThreadStatsDotTile
+              commentsAnalyzed={summary.estimated_comments}
+              disagreementsCount={summary.disagreements.length}
+              providerLabel={provider}
+              readingTimeSaved={readingTimeSaved}
+              sourceUrl={safeOriginalUrl}
+              sourceLabel={sourceLabel}
+              active
+              reducedMotion={reducedMotion || isRestoredFromHistory}
+              headerAction={
+                <ExpandTileButton
+                  title="Thread stats"
+                  onClick={() => setExpandedTile('stats')}
+                />
+              }
+              extraFooter={
+                <div className="pt-2 border-t border-[#E2E6EC] dark:border-white/[0.06] space-y-2.5">
+                  <div className="flex flex-wrap gap-1.5">
+                    {safeOriginalUrl && onToggleBookmark && (
+                      <button
+                        data-no-print="true"
+                        type="button"
+                        onClick={() =>
+                          onToggleBookmark({
+                            title: summary.title,
+                            url: safeOriginalUrl,
+                            domain: formatDisplayDomain(safeOriginalUrl),
+                            snippet: summary.tldr,
+                            sourceKind: 'thread',
+                            isDirect: true,
+                          })
+                        }
+                        aria-pressed={isOriginalBookmarked}
+                        className="min-h-[30px] px-3 rounded-full border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#141416] text-[12.5px] font-medium inline-flex items-center gap-1.5 hover:border-[#5B5BF0]"
+                      >
+                        {isOriginalBookmarked ? (
+                          <BookmarkCheck className="w-3.5 h-3.5 text-[#5B5BF0]" aria-hidden="true" />
+                        ) : (
+                          <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>{isOriginalBookmarked ? 'Saved' : 'Save link'}</span>
+                      </button>
+                    )}
+
+                    {onSearchWeb && (
+                      <button
+                        data-no-print="true"
+                        type="button"
+                        onClick={() => onSearchWeb(summary.title)}
+                        className="min-h-[30px] px-3 rounded-full border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#141416] text-[12.5px] font-medium inline-flex items-center gap-1.5 hover:border-[#5B5BF0]"
+                      >
+                        <Search className="w-3.5 h-3.5 text-[#5B5BF0]" aria-hidden="true" />
+                        <span>Web search</span>
+                      </button>
+                    )}
+
+                    <a
+                      data-no-print="true"
+                      href={topicGoogleUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[30px] px-3 rounded-full border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#141416] text-[12.5px] font-medium inline-flex items-center gap-1.5 hover:border-[#5B5BF0]"
+                    >
+                      <Globe className="w-3.5 h-3.5 text-[#5B5BF0]" aria-hidden="true" />
+                      <span>Google</span>
+                    </a>
+                  </div>
+
+                  {visibleLinks.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {visibleLinks.map((lnk) => (
+                        <DomainLinkChip
+                          key={lnk.url}
+                          href={lnk.url}
+                          label={lnk.domain}
+                          isDiscussion={lnk.isDiscussion}
+                        />
+                      ))}
+                      {onSummarizeUrl && visibleLinks[0] && (
+                        <button
+                          type="button"
+                          onClick={() => onSummarizeUrl(visibleLinks[0].url)}
+                          className="min-h-[30px] px-3 rounded-full border border-[#DCE2E7] dark:border-white/[0.08] text-[12.5px] font-medium text-[#5B5BF0] dark:text-[#9696FF] hover:border-[#5B5BF0]"
+                        >
+                          Summarize linked
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {!safeOriginalUrl && visibleLinks.length === 0 && (
+                    <p className="text-[12.5px] text-[#4B5563] dark:text-[#8A8F98]">
+                      Source: {sourceDomainText}
+                    </p>
+                  )}
+                </div>
+              }
+            />
+          </div>
+        </aside>
+      </div>
+
+      {/* Modals */}
+      {renderExpandModal()}
+
       {activeLightboxImage && safeLightboxUrl && (
         <div
           role="dialog"
@@ -2255,9 +2372,9 @@ export function SummaryFeed({
             onClick={() => setLightboxIndex(null)}
             className="fixed inset-0 cursor-default"
           />
-          <div className="relative z-10 max-w-4xl w-full rounded-2xl border border-[#242C34] bg-[#14191F] p-3 sm:p-4">
+          <div className="relative z-10 max-w-4xl w-full rounded-[24px] border border-white/[0.1] bg-[#141416] p-4">
             <div className="flex items-center justify-between gap-2 mb-2.5">
-              <p className="text-[14px] font-medium text-[#EFF3F6] truncate">
+              <p className="text-[14px] font-medium text-[#F2F2F3] truncate">
                 {activeLightboxImage.alt}
               </p>
               <div className="flex items-center gap-2 shrink-0">
@@ -2265,7 +2382,7 @@ export function SummaryFeed({
                   href={safeLightboxUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="min-h-[36px] px-3 rounded-lg text-[13px] font-medium text-[#9696FF] hover:bg-[#20272F] inline-flex items-center gap-1 whitespace-nowrap transition-colors duration-150"
+                  className="min-h-[34px] px-3 rounded-full text-[13px] font-medium text-[#9696FF] hover:bg-[#1B1B1F] inline-flex items-center gap-1"
                 >
                   <span>Open original</span>
                   <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
@@ -2274,13 +2391,13 @@ export function SummaryFeed({
                   type="button"
                   onClick={() => setLightboxIndex(null)}
                   aria-label="Close image preview"
-                  className="w-10 h-10 rounded-lg flex items-center justify-center text-[#CBD5DF] hover:text-white hover:bg-[#20272F] shrink-0 transition-colors duration-150"
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[#C9CED6] hover:text-white hover:bg-[#1B1B1F]"
                 >
                   <X className="w-5 h-5" aria-hidden="true" />
                 </button>
               </div>
             </div>
-            <div className="relative flex items-center justify-center bg-[#0D1116] rounded-xl overflow-hidden max-h-[75vh]">
+            <div className="relative flex items-center justify-center bg-[#0B0B0D] rounded-2xl overflow-hidden max-h-[75vh]">
               <img
                 src={safeLightboxUrl}
                 alt={activeLightboxImage.alt}
@@ -2297,7 +2414,7 @@ export function SummaryFeed({
                         (lightboxIndex - 1 + visibleImages.length) % visibleImages.length,
                       )
                     }
-                    className="absolute left-2 w-10 h-10 rounded-lg bg-black/70 text-white flex items-center justify-center hover:bg-black transition-colors duration-150"
+                    className="absolute left-2 w-10 h-10 rounded-full bg-black/70 text-white flex items-center justify-center hover:bg-black"
                   >
                     <ChevronLeft className="w-5 h-5" aria-hidden="true" />
                   </button>
@@ -2305,7 +2422,7 @@ export function SummaryFeed({
                     type="button"
                     aria-label="Next image"
                     onClick={() => setLightboxIndex((lightboxIndex + 1) % visibleImages.length)}
-                    className="absolute right-2 w-10 h-10 rounded-lg bg-black/70 text-white flex items-center justify-center hover:bg-black transition-colors duration-150"
+                    className="absolute right-2 w-10 h-10 rounded-full bg-black/70 text-white flex items-center justify-center hover:bg-black"
                   >
                     <ChevronRight className="w-5 h-5" aria-hidden="true" />
                   </button>
@@ -2315,6 +2432,6 @@ export function SummaryFeed({
           </div>
         </div>
       )}
-    </div>
+    </motion.div>
   );
 }

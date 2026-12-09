@@ -123,7 +123,7 @@ export function ThreadInput({
       <section
         data-no-print="true"
         aria-label="Thread input"
-        className="relative overflow-hidden rounded-2xl border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#12151B] px-4 sm:px-5 py-3.5"
+        className="relative overflow-hidden rounded-[22px] border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] px-4 sm:px-5 py-3.5"
       >
         {isLoading && (
           <div
@@ -196,7 +196,7 @@ export function ThreadInput({
     <section
       data-no-print="true"
       aria-label="Thread input"
-      className="relative overflow-hidden rounded-2xl border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#12151B] p-4 sm:p-6 shadow-[0_12px_36px_-26px_rgba(0,0,0,0.65)]"
+      className="relative overflow-hidden rounded-[24px] border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] p-4 sm:p-6"
     >
       {isLoading && (
         <div
@@ -212,11 +212,11 @@ export function ThreadInput({
         <div
           role="tablist"
           aria-label="Input mode"
-          className="relative grid grid-cols-2 w-[232px] rounded-full p-1 border border-[#D4DBE2] dark:border-white/[0.1] bg-[#F3F5F8] dark:bg-[#0A0B0D]"
+          className="relative grid grid-cols-2 w-[232px] rounded-full p-1 border border-[#D4DBE2] dark:border-white/[0.08] bg-[#EEF1F5] dark:bg-[#141416]"
         >
           <span
             aria-hidden="true"
-            className={`absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-full bg-[#0F1419] dark:bg-white transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform ${
+            className={`absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-full bg-[#0F1419] dark:bg-[#F2F2F3] transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform ${
               mode === 'link' ? 'translate-x-full' : 'translate-x-0'
             }`}
           />
@@ -305,7 +305,7 @@ export function ThreadInput({
             onKeyDown={handleTextareaKeyDown}
             rows={6}
             placeholder="Paste the thread text here — the original post and its comments."
-            className="w-full rounded-xl border border-[#DCE2E7] dark:border-[#262F38] bg-[#F7F8FA] dark:bg-[#0B0E11] p-3.5 text-[15px] leading-relaxed text-[#0F1419] dark:text-[#EFF3F6] placeholder:text-[#65727D] dark:placeholder:text-[#7E8B96] resize-y min-h-[152px]"
+            className="w-full rounded-xl border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#141416] p-3.5 text-[15px] leading-relaxed text-[#0F1419] dark:text-[#F2F2F3] placeholder:text-[#65727D] dark:placeholder:text-[#8A8F98] resize-y min-h-[152px]"
           />
 
           {looksLikePastedLink && (
@@ -350,7 +350,7 @@ export function ThreadInput({
               onChange={(e) => onChangeLink(e.target.value)}
               onKeyDown={handleLinkKeyDown}
               placeholder="Paste a thread link, e.g. https://www.reddit.com/r/..."
-              className="w-full min-h-[48px] pl-10 pr-24 rounded-xl text-[15px] border border-[#DCE2E7] dark:border-[#262F38] bg-[#F7F8FA] dark:bg-[#0B0E11] text-[#0F1419] dark:text-[#EFF3F6] placeholder:text-[#65727D] dark:placeholder:text-[#7E8B96]"
+              className="w-full min-h-[48px] pl-10 pr-24 rounded-xl text-[15px] border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#141416] text-[#0F1419] dark:text-[#F2F2F3] placeholder:text-[#65727D] dark:placeholder:text-[#8A8F98]"
             />
             {safeLinkHref && (
               <a

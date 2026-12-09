@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react';
+import { motion } from 'motion/react';
 import {
   BookOpen,
   Code2,
   Compass,
   Cpu,
   ExternalLink,
+  History,
+  PanelLeftOpen,
   Pin,
   Search,
   ThumbsUp,
@@ -19,6 +22,7 @@ import {
 } from '../utils/categoryTheme';
 import { formatRelativeTime } from '../utils/threadParser';
 import { formatDisplayDomain, safeHttpUrl } from '../utils/links';
+import { usePrefersReducedMotion } from './ThreadVisualPrimitives';
 
 interface HistoryContentProps {
   entries: HistoryEntry[];
@@ -33,19 +37,24 @@ interface HistoryContentProps {
   onCloseSheet?: () => void;
 }
 
-function CategoryIcon({ category }: { category: VisualThreadCategory }) {
-  const iconClass = 'w-3.5 h-3.5';
+function CategoryIcon({
+  category,
+  sizeClass = 'w-3.5 h-3.5',
+}: {
+  category: VisualThreadCategory;
+  sizeClass?: string;
+}) {
   switch (category) {
     case 'recommendations':
-      return <ThumbsUp className={iconClass} aria-hidden="true" />;
+      return <ThumbsUp className={sizeClass} aria-hidden="true" />;
     case 'hardware':
-      return <Cpu className={iconClass} aria-hidden="true" />;
+      return <Cpu className={sizeClass} aria-hidden="true" />;
     case 'engineering':
-      return <Code2 className={iconClass} aria-hidden="true" />;
+      return <Code2 className={sizeClass} aria-hidden="true" />;
     case 'travel':
-      return <Compass className={iconClass} aria-hidden="true" />;
+      return <Compass className={sizeClass} aria-hidden="true" />;
     case 'reading':
-      return <BookOpen className={iconClass} aria-hidden="true" />;
+      return <BookOpen className={sizeClass} aria-hidden="true" />;
   }
 }
 
@@ -92,6 +101,7 @@ function HistoryListBody({
   inSheet,
   onCloseSheet,
 }: HistoryContentProps) {
+  const reducedMotion = usePrefersReducedMotion();
   const [typeFilter, setTypeFilter] = useState<'all' | ThreadType>('all');
 
   const availableTypes: ThreadType[] = [];
@@ -123,70 +133,77 @@ function HistoryListBody({
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      <div className="flex items-center justify-between gap-2 mb-3">
-        <h2 className="text-[15px] font-bold text-[#0F1419] dark:text-[#EFF3F6]">
-          Recent threads
-        </h2>
+      <div className="flex items-center justify-between gap-2 mb-3 px-0.5">
+        <div className="flex items-center gap-2">
+          <h2 className="font-display text-[14.5px] font-semibold text-[#0F1419] dark:text-[#F2F2F3]">
+            Recent threads
+          </h2>
+          {entries.length > 0 && (
+            <span className="text-[12.5px] tabular-nums text-[#4B5563] dark:text-[#8A8F98]">
+              {entries.length}
+            </span>
+          )}
+        </div>
         <div className="flex items-center gap-1">
           {entries.length > 0 && (
             <button
               type="button"
               onClick={onClearAll}
-              className="min-h-[34px] px-2 rounded-lg text-[13px] font-medium text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#BE123C] dark:hover:text-[#FDA4AF] transition-colors duration-150 whitespace-nowrap"
+              className="min-h-[30px] px-2 rounded-lg text-[12.5px] font-medium text-[#4B5563] dark:text-[#8A8F98] hover:text-[#BE123C] dark:hover:text-[#FF5C7A] transition-colors duration-150 whitespace-nowrap"
             >
-              Clear all
+              Clear
             </button>
           )}
           {inSheet && onCloseSheet && (
             <button
               type="button"
               onClick={onCloseSheet}
-              aria-label="Close history"
-              className="w-10 h-10 rounded-lg flex items-center justify-center text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6] transition-colors duration-150"
+              aria-label="Close threads drawer"
+              className="w-9 h-9 rounded-full flex items-center justify-center text-[#4B5563] dark:text-[#8A8F98] hover:text-[#0F1419] dark:hover:text-[#F2F2F3] hover:bg-[#F1F3F6] dark:hover:bg-[#1B1B1F] transition-colors duration-150"
             >
-              <X className="w-5 h-5" aria-hidden="true" />
+              <X className="w-4 h-4" aria-hidden="true" />
             </button>
           )}
         </div>
       </div>
 
-      {/* History search filter */}
-      <div className="relative mb-2.5">
+      {/* Filter input */}
+      <div className="relative mb-3">
         <Search
           aria-hidden="true"
-          className="w-4 h-4 text-[#4B5563] dark:text-[#9BA6B2] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+          className="w-3.5 h-3.5 text-[#4B5563] dark:text-[#8A8F98] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
         />
         <label
-          htmlFor={inSheet ? 'history-search-mobile' : 'history-search-desktop'}
+          htmlFor={inSheet ? 'history-search-drawer' : 'history-search-desktop'}
           className="sr-only"
         >
           Filter recent threads
         </label>
         <input
-          id={inSheet ? 'history-search-mobile' : 'history-search-desktop'}
+          id={inSheet ? 'history-search-drawer' : 'history-search-desktop'}
           type="search"
           value={searchQuery}
           onChange={(e) => onSearchChange(e.target.value)}
-          placeholder="Filter saved threads"
-          className="w-full min-h-[38px] pl-9 pr-3 rounded-lg text-[13px] bg-[#F7F8FA] dark:bg-[#0D1116] border border-[#D4DBE2] dark:border-[#262F38] text-[#0F1419] dark:text-[#EFF3F6] placeholder:text-[#4B5563] dark:placeholder:text-[#9BA6B2] focus-visible:border-[#5B5BF0] transition-colors duration-150"
+          placeholder="Filter threads..."
+          className="w-full min-h-[36px] pl-8.5 pr-3 rounded-full text-[13px] bg-[#F2F4F7] dark:bg-[#1B1B1F] border border-[#DCE2E7] dark:border-white/[0.08] text-[#0F1419] dark:text-[#F2F2F3] placeholder:text-[#6B7280] dark:placeholder:text-[#8A8F98] focus-visible:border-[#5B5BF0] transition-colors duration-150"
         />
       </div>
 
-      {/* Category filter buttons */}
+      {/* Optional compact type filter */}
       {availableTypes.length >= 2 && (
         <div
           role="group"
           aria-label="Filter recent threads by type"
-          className="flex flex-wrap gap-1 mb-3"
+          className="flex items-center gap-1 overflow-x-auto no-scrollbar mb-3 pb-0.5"
         >
           <button
             type="button"
             onClick={() => setTypeFilter('all')}
             aria-pressed={typeFilter === 'all'}
-            className={`min-h-[32px] px-2.5 rounded-md text-[13px] font-medium transition-colors duration-150 whitespace-nowrap ${
+            className={`min-h-[26px] px-2.5 rounded-full text-[11.5px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 ${
               typeFilter === 'all'
                 ? 'bg-[#5B5BF0] text-white'
-                : 'text-[#4B5563] dark:text-[#9BA6B2] hover:bg-[#EEF2F5] dark:hover:bg-[#1B222A] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
+                : 'text-[#4B5563] dark:text-[#8A8F98] hover:bg-[#F1F3F6] dark:hover:bg-[#1B1B1F]'
             }`}
           >
             All
@@ -199,10 +216,10 @@ function HistoryListBody({
                 type="button"
                 onClick={() => setTypeFilter(active ? 'all' : threadType)}
                 aria-pressed={active}
-                className={`min-h-[32px] px-2.5 rounded-md text-[13px] font-medium capitalize transition-colors duration-150 whitespace-nowrap ${
+                className={`min-h-[26px] px-2.5 rounded-full text-[11.5px] font-medium capitalize transition-colors duration-150 whitespace-nowrap shrink-0 ${
                   active
                     ? 'bg-[#5B5BF0] text-white'
-                    : 'text-[#4B5563] dark:text-[#9BA6B2] hover:bg-[#EEF2F5] dark:hover:bg-[#1B222A] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
+                    : 'text-[#4B5563] dark:text-[#8A8F98] hover:bg-[#F1F3F6] dark:hover:bg-[#1B1B1F]'
                 }`}
               >
                 {threadType}
@@ -213,17 +230,18 @@ function HistoryListBody({
       )}
 
       {entries.length === 0 ? (
-        <p className="text-[13px] text-[#4B5563] dark:text-[#9BA6B2] py-4 leading-relaxed">
+        <p className="text-[13px] text-[#4B5563] dark:text-[#8A8F98] py-3 leading-relaxed">
           Your last 10 summarized threads will appear here.
         </p>
       ) : filtered.length === 0 ? (
-        <p className="text-[13px] text-[#4B5563] dark:text-[#9BA6B2] py-4">
+        <p className="text-[13px] text-[#4B5563] dark:text-[#8A8F98] py-3">
           {query ? `No threads match “${searchQuery}”.` : `No ${typeFilter} threads saved.`}
         </p>
       ) : (
-        <ul className="space-y-1.5 overflow-y-auto pr-0.5 min-h-0">
+        <ul className="flex flex-col divide-y divide-[#ECEFF3] dark:divide-white/[0.06] overflow-y-auto pr-0.5 min-h-0">
           {filtered.map((entry) => {
             const isActive = entry.id === activeId;
+            const displayTitle = entry.title || entry.result?.title || 'Untitled thread';
             const snippet = (
               entry.result.best_answer?.summary ||
               entry.result.tldr ||
@@ -231,7 +249,7 @@ function HistoryListBody({
             ).trim();
             const visualCat = inferVisualThreadCategory(
               entry.result.thread_type,
-              entry.title,
+              displayTitle,
               snippet,
             );
             const catMeta = VISUAL_CATEGORY_META[visualCat];
@@ -249,12 +267,21 @@ function HistoryListBody({
             return (
               <li
                 key={entry.id}
-                className={`group relative rounded-lg border-l-[3px] transition-colors duration-150 ${
+                className={`group relative rounded-r-xl transition-colors duration-150 ${
                   isActive
-                    ? 'border-l-[#5B5BF0] bg-[#5B5BF0]/[0.08] dark:bg-[#5B5BF0]/[0.15]'
-                    : 'border-l-transparent hover:bg-[#F1F3F6] dark:hover:bg-[#1B222A]'
+                    ? 'bg-[#5B5BF0]/[0.07] dark:bg-white/[0.05]'
+                    : 'hover:bg-[#F4F6F8] dark:hover:bg-white/[0.03]'
                 }`}
               >
+                {isActive && (
+                  <motion.span
+                    layoutId={reducedMotion || inSheet ? undefined : 'active-history-bar'}
+                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                    aria-hidden="true"
+                    className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-full bg-[#5B5BF0]"
+                  />
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
@@ -264,25 +291,31 @@ function HistoryListBody({
                     }
                   }}
                   aria-current={isActive ? 'true' : undefined}
-                  className="w-full text-left px-2.5 py-2.5 rounded-lg flex items-start gap-2.5 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5B5BF0]"
+                  className="w-full text-left pl-3 pr-2 py-2.5 flex items-start gap-2.5 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5B5BF0]"
                 >
                   <span
                     aria-hidden="true"
                     title={catMeta.label}
-                    className={`w-7 h-7 rounded-lg shrink-0 mt-0.5 flex items-center justify-center ${catMeta.chipClass}`}
+                    className={`w-7 h-7 rounded-full shrink-0 mt-0.5 flex items-center justify-center ${catMeta.chipClass}`}
                   >
                     <CategoryIcon category={visualCat} />
                   </span>
                   <span className="min-w-0 flex-1 block">
-                    <span className="block text-[14px] font-semibold leading-snug text-[#0F1419] dark:text-[#EFF3F6] line-clamp-2 pr-1">
-                      {entry.title}
+                    <span
+                      className={`block text-[13.5px] leading-snug line-clamp-2 pr-1 ${
+                        isActive
+                          ? 'font-semibold text-[#0F1419] dark:text-[#F2F2F3]'
+                          : 'font-medium text-[#1F2937] dark:text-[#F2F2F3]'
+                      }`}
+                    >
+                      {displayTitle}
                     </span>
                     {snippet && (
-                      <span className="mt-0.5 block text-[13px] leading-snug text-[#4B5563] dark:text-[#9BA6B2] line-clamp-1">
+                      <span className="mt-0.5 block text-[12.5px] leading-snug text-[#4B5563] dark:text-[#8A8F98] truncate">
                         {snippet}
                       </span>
                     )}
-                    <span className="mt-1 block text-[13px] leading-tight text-[#4B5563] dark:text-[#9BA6B2] tabular-nums truncate">
+                    <span className="mt-0.5 block text-[12px] leading-tight text-[#6B7280] dark:text-[#8A8F98] tabular-nums truncate">
                       {entry.pinned && (
                         <span className="text-[#4646D8] dark:text-[#9696FF] font-medium">
                           Pinned ·{' '}
@@ -293,42 +326,42 @@ function HistoryListBody({
                   </span>
                 </button>
 
-                {/* Open, pin & delete icons: hidden until hover or keyboard focus */}
-                <div className="absolute top-1.5 right-1.5 flex items-center gap-0.5 rounded-md bg-[#FFFFFF]/95 dark:bg-[#14191F]/95 border border-[#D4DBE2] dark:border-[#2C3642] px-0.5 py-0.5 shadow-xs opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto transition-opacity duration-150">
+                {/* Open, pin & delete icons: anchored at bottom-right on hover/focus so title stays legible */}
+                <div className="absolute bottom-1.5 right-1.5 flex items-center gap-0.5 rounded-lg bg-[#FFFFFF]/95 dark:bg-[#141416]/95 border border-[#D4DBE2] dark:border-white/[0.1] px-0.5 py-0.5 shadow-xs opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto transition-opacity duration-150">
                   {sourceHref && (
                     <a
                       href={sourceHref}
                       target="_blank"
                       rel="noopener noreferrer"
                       title={`Open source (${entry.sourceLabel || 'link'})`}
-                      aria-label={`Open original source for "${entry.title}"`}
-                      className="w-7 h-7 rounded flex items-center justify-center text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#4646D8] dark:hover:text-[#9696FF] hover:bg-[#F1F3F6] dark:hover:bg-[#222B35] transition-colors duration-150"
+                      aria-label={`Open original source for "${displayTitle}"`}
+                      className="w-6 h-6 rounded flex items-center justify-center text-[#4B5563] dark:text-[#8A8F98] hover:text-[#5B5BF0] dark:hover:text-[#9696FF] hover:bg-[#F1F3F6] dark:hover:bg-[#1B1B1F]"
                     >
-                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
                     </a>
                   )}
                   <button
                     type="button"
                     onClick={() => onTogglePin(entry.id)}
-                    aria-label={entry.pinned ? `Unpin "${entry.title}"` : `Pin "${entry.title}"`}
+                    aria-label={entry.pinned ? `Unpin "${displayTitle}"` : `Pin "${displayTitle}"`}
                     aria-pressed={Boolean(entry.pinned)}
                     title={entry.pinned ? 'Unpin' : 'Pin'}
-                    className={`w-7 h-7 rounded flex items-center justify-center hover:bg-[#F1F3F6] dark:hover:bg-[#222B35] transition-colors duration-150 ${
+                    className={`w-6 h-6 rounded flex items-center justify-center hover:bg-[#F1F3F6] dark:hover:bg-[#1B1B1F] ${
                       entry.pinned
-                        ? 'text-[#4646D8] dark:text-[#9696FF]'
-                        : 'text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-[#EFF3F6]'
+                        ? 'text-[#5B5BF0] dark:text-[#9696FF]'
+                        : 'text-[#4B5563] dark:text-[#8A8F98] hover:text-[#0F1419] dark:hover:text-[#F2F2F3]'
                     }`}
                   >
-                    <Pin className="w-3.5 h-3.5" aria-hidden="true" />
+                    <Pin className="w-3 h-3" aria-hidden="true" />
                   </button>
                   <button
                     type="button"
                     onClick={() => onDelete(entry.id)}
-                    aria-label={`Delete "${entry.title}"`}
+                    aria-label={`Delete "${displayTitle}"`}
                     title="Delete"
-                    className="w-7 h-7 rounded flex items-center justify-center text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#BE123C] dark:hover:text-[#FDA4AF] hover:bg-[#F1F3F6] dark:hover:bg-[#222B35] transition-colors duration-150"
+                    className="w-6 h-6 rounded flex items-center justify-center text-[#4B5563] dark:text-[#8A8F98] hover:text-[#BE123C] dark:hover:text-[#FF5C7A] hover:bg-[#F1F3F6] dark:hover:bg-[#1B1B1F]"
                   >
-                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <Trash2 className="w-3 h-3" aria-hidden="true" />
                   </button>
                 </div>
               </li>
@@ -340,16 +373,69 @@ function HistoryListBody({
   );
 }
 
+/**
+ * 224px left rail inside the 3-column hybrid /app layout (desktop lg+).
+ */
 export function HistorySidebar(props: HistoryContentProps) {
   return (
     <aside
       aria-label="Recent threads"
-      className="hidden min-[900px]:block sticky top-[80px] w-[256px] shrink-0"
+      className="hidden lg:flex flex-col sticky top-[84px] w-[224px] shrink-0 max-h-[calc(100vh-108px)]"
     >
-      <div className="rounded-xl border border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF] dark:bg-[#14191F] p-4 max-h-[calc(100vh-104px)] flex flex-col">
-        <HistoryListBody {...props} />
-      </div>
+      <HistoryListBody {...props} />
     </aside>
+  );
+}
+
+/**
+ * Preserved compact rail export for compatibility.
+ */
+export function HistoryRail(props: HistoryContentProps) {
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [drawerOpen]);
+
+  return (
+    <>
+      <aside
+        aria-label="Recent threads rail"
+        className="hidden lg:flex flex-col items-center gap-2 sticky top-[84px] w-[56px] shrink-0 rounded-[20px] border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F8F9FB] dark:bg-[#1B1B1F] p-2"
+      >
+        <button
+          type="button"
+          onClick={() => setDrawerOpen(true)}
+          aria-expanded={drawerOpen}
+          aria-label={`Open Threads drawer (${props.entries.length} saved)`}
+          className="w-10 h-10 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[#0F1419] dark:text-[#F2F2F3] hover:bg-[#5B5BF0]/10"
+        >
+          <PanelLeftOpen className="w-4 h-4" aria-hidden="true" />
+          <span className="text-[12px] font-semibold tabular-nums">{props.entries.length}</span>
+        </button>
+      </aside>
+
+      {drawerOpen && (
+        <div className="fixed inset-0 z-50 flex" role="dialog" aria-modal="true" aria-label="Threads drawer">
+          <button
+            type="button"
+            aria-label="Close Threads drawer backdrop"
+            onClick={() => setDrawerOpen(false)}
+            className="fixed inset-0 bg-black/55"
+          />
+          <div className="relative z-10 w-full max-w-[320px] h-full bg-[#FFFFFF] dark:bg-[#141416] border-r border-[#DCE2E7] dark:border-white/[0.06] p-5 flex flex-col">
+            <HistoryListBody {...props} inSheet onCloseSheet={() => setDrawerOpen(false)} />
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -363,11 +449,20 @@ export function HistoryBottomSheet({
   onClose,
   ...rest
 }: HistoryBottomSheetProps) {
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   return (
     <div
-      className="min-[900px]:hidden fixed inset-0 z-50 flex flex-col justify-end"
+      className="lg:hidden fixed inset-0 z-50 flex flex-col justify-end"
       role="dialog"
       aria-modal="true"
       aria-label="Recent threads"
@@ -378,13 +473,32 @@ export function HistoryBottomSheet({
         onClick={onClose}
         className="fixed inset-0 bg-black/60"
       />
-      <div className="relative z-10 rounded-t-2xl border-t border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF] dark:bg-[#14191F] p-5 max-h-[80vh] flex flex-col">
+      <div className="relative z-10 rounded-t-3xl border-t border-[#DCE2E7] dark:border-white/[0.06] bg-[#FFFFFF] dark:bg-[#141416] p-5 max-h-[82vh] flex flex-col">
         <div
           aria-hidden="true"
-          className="w-10 h-1 rounded-full bg-[#DCE2E7] dark:bg-[#262F38] mx-auto mb-3"
+          className="w-10 h-1 rounded-full bg-[#DCE2E7] dark:bg-white/[0.14] mx-auto mb-3"
         />
         <HistoryListBody {...rest} inSheet onCloseSheet={onClose} />
       </div>
     </div>
+  );
+}
+
+export function ThreadsTriggerButton({
+  count,
+  onClick,
+}: {
+  count: number;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="min-h-[38px] px-3.5 rounded-full text-[13px] font-medium border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F] text-[#374151] dark:text-[#C9CED6] hover:border-[#5B5BF0]/55 inline-flex items-center gap-2 whitespace-nowrap transition-colors duration-150"
+    >
+      <History className="w-4 h-4 text-[#5B5BF0] dark:text-[#9696FF]" aria-hidden="true" />
+      <span className="tabular-nums">Recent threads ({count})</span>
+    </button>
   );
 }

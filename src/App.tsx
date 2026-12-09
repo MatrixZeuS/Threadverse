@@ -1,5 +1,4 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import { History } from 'lucide-react';
 import type {
   ActualProvider,
   AppView,
@@ -38,6 +37,11 @@ import {
   truncateThreadInput,
 } from './utils/threadParser';
 import {
+  consumeLandingPrefillPayload,
+  ERGO_CHAIR_SAMPLE_SUMMARY,
+  PINNED_THREAD_COMMENTS,
+} from './utils/ergoChairSample';
+import {
   ApiClientError,
   askFollowUpViaServer,
   prefetchLinkViaServer,
@@ -48,10 +52,13 @@ import {
 } from './utils/apiClient';
 import { TopBar } from './components/TopBar';
 import { SearchEngine } from './components/SearchEngine';
-import { HistoryBottomSheet, HistorySidebar } from './components/HistoryPanel';
+import {
+  HistoryBottomSheet,
+  HistorySidebar,
+  ThreadsTriggerButton,
+} from './components/HistoryPanel';
 import { ThreadInput } from './components/ThreadInput';
 import { SummaryFeed } from './components/SummaryFeed';
-import { SidebarPanels } from './components/SidebarPanels';
 import type { ComponentType } from 'react';
 
 function lazyWithRetry<T extends ComponentType<any>>(
@@ -153,6 +160,7 @@ export default function App() {
   const [activeNotes, setActiveNotes] = useState('');
   const [followUps, setFollowUps] = useState<FollowUpTurn[]>([]);
   const [isInputCollapsed, setIsInputCollapsed] = useState(false);
+  const [isRestoredFromHistory, setIsRestoredFromHistory] = useState(false);
 
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [summarizeStage, setSummarizeStage] = useState<SummarizeStage | null>(null);
@@ -173,6 +181,73 @@ export default function App() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const linkInputRef = useRef<HTMLInputElement | null>(null);
   const webSearchInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Consume optional prefill or navigation intent submitted from the landing page
+  useEffect(() => {
+    const payload = consumeLandingPrefillPayload();
+    if (!payload) return;
+
+    if (payload.length || payload.language) {
+      setOptions((prev) => ({
+        ...prev,
+        ...(payload.length ? { length: payload.length } : {}),
+        ...(payload.language ? { language: payload.language } : {}),
+      }));
+    }
+
+    if (payload.input === '__summarize__') {
+      setActiveView('summarize');
+      setIsInputCollapsed(false);
+      return;
+    }
+
+    if (payload.input === '__preview__') {
+      const demoText = [
+        'Best ergonomic office chair under $200',
+        '',
+        'Posted by u/chair_hunter · r/BuyItForLife · 42 comments',
+        '',
+        ...PINNED_THREAD_COMMENTS.map(
+          (c) => `${c.author} · ${c.score} points · ${c.age} ago\n${c.body}`,
+        ),
+      ].join('\n\n');
+
+      setActiveView('summarize');
+      setInputMode('link');
+      setLinkUrl('https://www.reddit.com/r/BuyItForLife/comments/ergo200/best_ergonomic_office_chair_under_200/');
+      setThreadText('');
+      setActiveSourceText(demoText);
+      setActiveSourceUrl(
+        'https://www.reddit.com/r/BuyItForLife/comments/ergo200/best_ergonomic_office_chair_under_200/',
+      );
+      setActiveSourceLabel('r/BuyItForLife');
+      setCurrentSummary(ERGO_CHAIR_SAMPLE_SUMMARY);
+      setCurrentProvider('Gemini');
+      setIsRestoredFromHistory(false);
+      setIsInputCollapsed(true);
+      setSummaryError(null);
+      setSummaryErrorCode(null);
+      return;
+    }
+
+    setActiveView('summarize');
+    setIsInputCollapsed(false);
+    setSummaryError(null);
+    setSummaryErrorCode(null);
+    if (isSingleHttpUrl(payload.input)) {
+      setInputMode('link');
+      setLinkUrl(payload.input);
+      setThreadText('');
+      void runSummarize('link', payload.input);
+    } else {
+      const { text, wasTruncated: truncated } = truncateThreadInput(payload.input);
+      setInputMode('text');
+      setThreadText(text);
+      setLinkUrl('');
+      setWasTruncated(truncated);
+      void runSummarize('text', text);
+    }
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -224,7 +299,12 @@ export default function App() {
 
   // Warm the server link cache in the background while the user adjusts options
   useEffect(() => {
-    if (activeView !== 'summarize' || inputMode !== 'link' || !isSingleHttpUrl(linkUrl)) {
+    if (
+      activeView !== 'summarize' ||
+      inputMode !== 'link' ||
+      isInputCollapsed ||
+      !isSingleHttpUrl(linkUrl)
+    ) {
       setLinkPreview(null);
       setIsPrefetchingLink(false);
       return;
@@ -244,7 +324,7 @@ export default function App() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [activeView, inputMode, linkUrl]);
+  }, [activeView, inputMode, isInputCollapsed, linkUrl]);
 
   // --- Web Search handlers ---
 
@@ -393,6 +473,7 @@ export default function App() {
   const handleNewSummary = () => {
     setActiveView('summarize');
     setActiveHistoryId(null);
+    setIsRestoredFromHistory(false);
     setIsInputCollapsed(false);
     setThreadText('');
     setLinkUrl('');
@@ -501,6 +582,7 @@ export default function App() {
       };
 
       setHistory((prev) => addHistoryEntry(prev, entry));
+      setIsRestoredFromHistory(false);
       setActiveHistoryId(entry.id);
       setCurrentSummary(response.result);
       setCurrentProvider(response.provider);
@@ -550,6 +632,7 @@ export default function App() {
 
   const handleSelectHistory = (entry: HistoryEntry) => {
     setActiveView('summarize');
+    setIsRestoredFromHistory(true);
     setActiveHistoryId(entry.id);
     if (entry.inputMode === 'link') {
       setInputMode('link');
@@ -681,190 +764,181 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#F7F8FA] text-[#0F1419] dark:bg-[#0A0B0D] dark:text-[#EFF3F6] overflow-x-clip">
-      <TopBar
-        activeView={activeView}
-        onChangeView={setActiveView}
-        onNewSummary={handleNewSummary}
-        onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
-        theme={theme}
-        onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-        historyCount={history.length}
-        bookmarksCount={bookmarks.length}
-      />
+    <div className="min-h-screen bg-[#F6F7F9] text-[#0F1419] dark:bg-[#0B0B0D] dark:text-[#F2F2F3] sm:p-4 md:p-6 overflow-x-clip">
+      <div className="max-w-[1380px] mx-auto sm:rounded-[32px] border-x sm:border border-[#E2E6EC] dark:border-white/[0.06] bg-[#FFFFFF] dark:bg-[#141416] shadow-[0_28px_70px_rgba(0,0,0,0.12)] dark:shadow-[0_28px_70px_rgba(0,0,0,0.55)] min-h-[calc(100vh-48px)] flex flex-col">
+        <TopBar
+          activeView={activeView}
+          onChangeView={setActiveView}
+          onNewSummary={handleNewSummary}
+          onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
+          theme={theme}
+          onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+          historyCount={history.length}
+          bookmarksCount={bookmarks.length}
+        />
 
-      {activeView === 'search' && (
-        <main key="view-search" className="animate-fade-up w-full max-w-[1320px] mx-auto px-4 sm:px-6 py-5 sm:py-7">
-          <SearchEngine
-            query={webQuery}
-            scope={webScope}
-            timeRange={webTimeRange}
-            result={webResult}
-            isLoading={isWebSearching}
-            error={webSearchError}
-            searchHistory={searchHistory}
-            savedThreads={history}
-            bookmarks={bookmarks}
-            searchInputRef={webSearchInputRef}
-            onQueryChange={setWebQuery}
-            onSearch={handleRunWebSearch}
-            onScopeChange={handleScopeChange}
-            onTimeRangeChange={handleTimeRangeChange}
-            onResetSearch={handleResetSearch}
-            onSummarizeUrl={handleSummarizeUrl}
-            onToggleBookmark={handleToggleBookmark}
-            onOpenSavedThread={handleSelectHistory}
-            onRemoveSearchHistory={handleRemoveSearchHistory}
-            onClearSearchHistory={handleClearSearchHistory}
-            onSwitchToSummarize={() => setActiveView('summarize')}
-          />
-        </main>
-      )}
-
-      {activeView === 'summarize' && (
-        <div key="view-summarize" className="animate-fade-up w-full max-w-[1360px] mx-auto px-4 min-[900px]:px-6 py-6 flex flex-col min-[900px]:flex-row flex-wrap min-[1280px]:flex-nowrap gap-5 items-start">
-          <HistorySidebar
-            entries={history}
-            activeId={activeHistoryId}
-            searchQuery={historyFilterQuery}
-            onSearchChange={setHistoryFilterQuery}
-            onSelect={handleSelectHistory}
-            onTogglePin={handleTogglePinHistory}
-            onDelete={handleDeleteHistory}
-            onClearAll={handleClearHistory}
-          />
-
-          <main className="w-full min-w-0 flex-1 space-y-4">
-            {/* Compact mobile history trigger */}
-            {history.length > 0 && (
-              <div className="min-[900px]:hidden flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsMobileHistoryOpen(true)}
-                  className="min-h-[38px] px-3 rounded-xl text-[13px] font-medium border border-[#DCE2E7] dark:border-[#242C34] bg-[#FFFFFF] dark:bg-[#14191F] text-[#374151] dark:text-[#BAC3CC] inline-flex items-center gap-2 whitespace-nowrap"
-                >
-                  <History className="w-4 h-4 text-[#5A6672] dark:text-[#8592A0]" aria-hidden="true" />
-                  <span className="tabular-nums">Recent threads ({history.length})</span>
-                </button>
-              </div>
-            )}
-
-            <ThreadInput
-              mode={inputMode}
-              textValue={threadText}
-              linkValue={linkUrl}
-              wasTruncated={wasTruncated}
-              options={options}
-              isLoading={isSummarizing}
-              isCollapsed={isInputCollapsed}
-              hasActiveSummary={Boolean(currentSummary)}
-              summarizeStage={summarizeStage}
-              linkPreview={linkPreview}
-              isPrefetchingLink={isPrefetchingLink}
-              error={summaryError}
-              errorCode={summaryErrorCode}
-              onChangeMode={handleModeChange}
-              onChangeText={handleTextChange}
-              onChangeLink={handleLinkChange}
-              onSwitchToLinkFromText={handleSwitchToLinkFromText}
-              onSwitchToTextFromError={handleSwitchToTextFromError}
-              onChangeOptions={setOptions}
-              onToggleCollapse={() => setIsInputCollapsed((prev) => !prev)}
-              onSubmit={handleSummarize}
-              onLoadSample={handleLoadSample}
-              onFindThreadsInSearch={() => {
-                setWebScope('discussions');
-                setActiveView('search');
-                window.setTimeout(() => webSearchInputRef.current?.focus(), 0);
-              }}
-              textareaRef={textareaRef}
-              linkInputRef={linkInputRef}
-            />
-
-            <SummaryFeed
-              summary={currentSummary}
-              provider={currentProvider}
-              sourceText={activeSourceText}
-              sourceUrl={activeSourceUrl}
-              sourceLabel={activeSourceLabel}
-              sourceChars={activeSourceLabel ? activeSourceText.length : null}
-              images={activeImages}
-              checkedActions={checkedActions}
-              notes={activeNotes}
-              onChangeNotes={handleChangeNotes}
+        {activeView === 'search' && (
+          <main key="view-search" className="animate-fade-up w-full px-4 sm:px-6 py-5 sm:py-7 flex-1">
+            <SearchEngine
+              query={webQuery}
+              scope={webScope}
+              timeRange={webTimeRange}
+              result={webResult}
+              isLoading={isWebSearching}
+              error={webSearchError}
+              searchHistory={searchHistory}
+              savedThreads={history}
               bookmarks={bookmarks}
-              onToggleBookmark={handleToggleBookmark}
+              searchInputRef={webSearchInputRef}
+              onQueryChange={setWebQuery}
+              onSearch={handleRunWebSearch}
+              onScopeChange={handleScopeChange}
+              onTimeRangeChange={handleTimeRangeChange}
+              onResetSearch={handleResetSearch}
               onSummarizeUrl={handleSummarizeUrl}
-              onSearchWeb={(q) => void handleRunWebSearch(q, 'all', 'any')}
-              onGoToSearch={() => {
-                setActiveView('search');
-                window.setTimeout(() => webSearchInputRef.current?.focus(), 0);
-              }}
-              isLoading={isSummarizing}
-              summarizeStage={summarizeStage}
-              streamedSource={streamedSource}
-              selectedMention={selectedMention}
-              onSelectMention={setSelectedMention}
-              onToggleAction={handleToggleAction}
-              followUps={followUps}
-              isFollowUpLoading={isFollowUpLoading}
-              followUpError={followUpError}
-              onAskFollowUp={handleAskFollowUp}
-              onClearFollowUps={handleClearFollowUps}
-              onLoadSample={handleLoadSample}
+              onToggleBookmark={handleToggleBookmark}
+              onOpenSavedThread={handleSelectHistory}
+              onRemoveSearchHistory={handleRemoveSearchHistory}
+              onClearSearchHistory={handleClearSearchHistory}
+              onSwitchToSummarize={() => setActiveView('summarize')}
             />
           </main>
+        )}
 
-          {(currentSummary || isSummarizing) && (
-            <Suspense fallback={null}>
-              <SidebarPanels
-                summary={currentSummary}
-                provider={currentProvider}
-                sourceText={activeSourceText}
-                sourceUrl={activeSourceUrl}
-                sourceLabel={activeSourceLabel}
-                isLoading={isSummarizing}
-                selectedMention={selectedMention}
-                onSelectMention={setSelectedMention}
-                onSearchWeb={(q) => void handleRunWebSearch(q, 'all', 'any')}
-              />
-            </Suspense>
-          )}
-        </div>
-      )}
-
-      {activeView === 'saved' && (
-        <main key="view-saved" className="animate-fade-up w-full max-w-[1320px] mx-auto px-4 sm:px-6 py-5 sm:py-7">
-          <Suspense fallback={null}>
-            <SavedCompareView
+        {activeView === 'summarize' && (
+          <div
+            key="view-summarize"
+            className="animate-fade-up w-full px-4 sm:px-6 py-5 sm:py-6 grid grid-cols-1 lg:grid-cols-[224px_minmax(0,1fr)] gap-6 items-start flex-1"
+          >
+            <HistorySidebar
               entries={history}
+              activeId={activeHistoryId}
+              searchQuery={historyFilterQuery}
+              onSearchChange={setHistoryFilterQuery}
               onSelect={handleSelectHistory}
               onTogglePin={handleTogglePinHistory}
               onDelete={handleDeleteHistory}
               onClearAll={handleClearHistory}
-              onSearchWeb={(q) => void handleRunWebSearch(q, 'all', 'any')}
-              onLoadSample={handleLoadSample}
-              onNewSummary={handleNewSummary}
             />
-          </Suspense>
-        </main>
-      )}
 
-      {activeView === 'bookmarks' && (
-        <main key="view-bookmarks" className="animate-fade-up w-full max-w-[1320px] mx-auto px-4 sm:px-6 py-5 sm:py-7">
-          <Suspense fallback={null}>
-            <BookmarksView
-              bookmarks={bookmarks}
-              onAddBookmark={handleToggleBookmark}
-              onDeleteBookmark={handleDeleteBookmark}
-              onClearBookmarks={handleClearBookmarks}
-              onSummarizeUrl={handleSummarizeUrl}
-              onSearchQuery={(q) => void handleRunWebSearch(q, 'all', 'any')}
-              onGoToSearch={() => setActiveView('search')}
-            />
-          </Suspense>
-        </main>
-      )}
+            <div className="w-full min-w-0 space-y-5">
+              {/* Compact mobile Threads drawer trigger */}
+              {history.length > 0 && (
+                <div className="lg:hidden flex items-center justify-between gap-2">
+                  <ThreadsTriggerButton
+                    count={history.length}
+                    onClick={() => setIsMobileHistoryOpen(true)}
+                  />
+                </div>
+              )}
+
+              <ThreadInput
+                mode={inputMode}
+                textValue={threadText}
+                linkValue={linkUrl}
+                wasTruncated={wasTruncated}
+                options={options}
+                isLoading={isSummarizing}
+                isCollapsed={isInputCollapsed}
+                hasActiveSummary={Boolean(currentSummary)}
+                summarizeStage={summarizeStage}
+                linkPreview={linkPreview}
+                isPrefetchingLink={isPrefetchingLink}
+                error={summaryError}
+                errorCode={summaryErrorCode}
+                onChangeMode={handleModeChange}
+                onChangeText={handleTextChange}
+                onChangeLink={handleLinkChange}
+                onSwitchToLinkFromText={handleSwitchToLinkFromText}
+                onSwitchToTextFromError={handleSwitchToTextFromError}
+                onChangeOptions={setOptions}
+                onToggleCollapse={() => setIsInputCollapsed((prev) => !prev)}
+                onSubmit={handleSummarize}
+                onLoadSample={handleLoadSample}
+                onFindThreadsInSearch={() => {
+                  setWebScope('discussions');
+                  setActiveView('search');
+                  window.setTimeout(() => webSearchInputRef.current?.focus(), 0);
+                }}
+                textareaRef={textareaRef}
+                linkInputRef={linkInputRef}
+              />
+
+              <SummaryFeed
+                summary={currentSummary}
+                provider={currentProvider}
+                resultLanguage={
+                  (activeHistoryId
+                    ? history.find((e) => e.id === activeHistoryId)?.options?.language
+                    : undefined) ?? options.language
+                }
+                sourceText={activeSourceText}
+                sourceUrl={activeSourceUrl}
+                sourceLabel={activeSourceLabel}
+                sourceChars={activeSourceLabel ? activeSourceText.length : null}
+                images={activeImages}
+                checkedActions={checkedActions}
+                notes={activeNotes}
+                onChangeNotes={handleChangeNotes}
+                bookmarks={bookmarks}
+                onToggleBookmark={handleToggleBookmark}
+                onSummarizeUrl={handleSummarizeUrl}
+                onSearchWeb={(q) => void handleRunWebSearch(q, 'all', 'any')}
+                onGoToSearch={() => {
+                  setActiveView('search');
+                  window.setTimeout(() => webSearchInputRef.current?.focus(), 0);
+                }}
+                isLoading={isSummarizing}
+                isRestoredFromHistory={isRestoredFromHistory}
+                summarizeStage={summarizeStage}
+                streamedSource={streamedSource}
+                selectedMention={selectedMention}
+                onSelectMention={setSelectedMention}
+                onToggleAction={handleToggleAction}
+                followUps={followUps}
+                isFollowUpLoading={isFollowUpLoading}
+                followUpError={followUpError}
+                onAskFollowUp={handleAskFollowUp}
+                onClearFollowUps={handleClearFollowUps}
+                onLoadSample={handleLoadSample}
+              />
+            </div>
+          </div>
+        )}
+
+        {activeView === 'saved' && (
+          <main key="view-saved" className="animate-fade-up w-full px-4 sm:px-6 py-5 sm:py-7 flex-1">
+            <Suspense fallback={null}>
+              <SavedCompareView
+                entries={history}
+                onSelect={handleSelectHistory}
+                onTogglePin={handleTogglePinHistory}
+                onDelete={handleDeleteHistory}
+                onClearAll={handleClearHistory}
+                onSearchWeb={(q) => void handleRunWebSearch(q, 'all', 'any')}
+                onLoadSample={handleLoadSample}
+                onNewSummary={handleNewSummary}
+              />
+            </Suspense>
+          </main>
+        )}
+
+        {activeView === 'bookmarks' && (
+          <main key="view-bookmarks" className="animate-fade-up w-full px-4 sm:px-6 py-5 sm:py-7 flex-1">
+            <Suspense fallback={null}>
+              <BookmarksView
+                bookmarks={bookmarks}
+                onAddBookmark={handleToggleBookmark}
+                onDeleteBookmark={handleDeleteBookmark}
+                onClearBookmarks={handleClearBookmarks}
+                onSummarizeUrl={handleSummarizeUrl}
+                onSearchQuery={(q) => void handleRunWebSearch(q, 'all', 'any')}
+                onGoToSearch={() => setActiveView('search')}
+              />
+            </Suspense>
+          </main>
+        )}
+      </div>
 
       {isMobileHistoryOpen && (
         <Suspense fallback={null}>

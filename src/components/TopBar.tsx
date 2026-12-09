@@ -1,5 +1,7 @@
 import { Command, Moon, Plus, Sun } from 'lucide-react';
+import { motion } from 'motion/react';
 import type { AppView } from '../types/thread';
+import { ThreadwiseLogoMark, usePrefersReducedMotion } from './ThreadVisualPrimitives';
 
 interface TopBarProps {
   activeView: AppView;
@@ -29,34 +31,31 @@ export function TopBar({
   historyCount,
   bookmarksCount,
 }: TopBarProps) {
+  const reducedMotion = usePrefersReducedMotion();
+
   return (
-    <header className="sticky top-0 z-30 border-b border-[#E2E6EB] dark:border-white/[0.08] bg-[#FFFFFF]/90 dark:bg-[#0A0B0D]/86 backdrop-blur-xl">
-      <div className="w-full max-w-[1360px] mx-auto px-3.5 sm:px-6 h-16 flex items-center justify-between gap-3 sm:gap-8">
-        {/* Zone 1: Brand wordmark */}
+    <header className="sticky top-0 z-30 border-b border-[#E2E6EC] dark:border-white/[0.06] bg-[#FFFFFF]/90 dark:bg-[#141416]/90 backdrop-blur-xl rounded-t-[28px] sm:rounded-t-[32px]">
+      <div className="w-full px-4 sm:px-6 py-2.5 md:py-0 md:h-16 flex flex-wrap md:flex-nowrap items-center justify-between gap-y-2.5 gap-x-3 sm:gap-x-6">
+        {/* Zone 1: Brand mark & wordmark */}
         <button
           type="button"
+          aria-label="Threadwise"
           onClick={() => onChangeView('search')}
           className="inline-flex items-center gap-2.5 text-left shrink-0 whitespace-nowrap group rounded-lg focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#5B5BF0]"
         >
-          <span
-            aria-hidden="true"
-            className="w-8 h-8 rounded-[8px] relative inline-flex shrink-0 overflow-hidden bg-[#141414] ring-1 ring-black/10 dark:ring-white/15 transition-transform duration-150 group-hover:scale-[1.04]"
-          >
-            <img
-              src="/assets/aistudio/image_681357a1.png"
-              alt=""
-              className="w-full h-full object-cover scale-[2.16] select-none pointer-events-none"
-            />
-          </span>
-          <span className="font-landing text-[16.5px] font-semibold tracking-[-0.025em] text-[#0F1419] dark:text-white whitespace-nowrap">
+          <ThreadwiseLogoMark
+            className="w-8 h-8 transition-transform duration-150 group-hover:scale-[1.04]"
+            variant="adaptive"
+          />
+          <span className="font-display text-[17.5px] font-semibold tracking-[-0.02em] text-[#0F1419] dark:text-[#F2F2F3] whitespace-nowrap">
             Threadwise
           </span>
         </button>
 
-        {/* Zone 2: Clean single-line text nav links with indigo active underline */}
+        {/* Zone 2: Pill switcher matching hybrid reference */}
         <nav
           aria-label="Primary navigation"
-          className="flex items-center gap-4 sm:gap-7 overflow-x-auto no-scrollbar min-w-0"
+          className="order-3 md:order-none w-full md:w-auto flex items-center justify-between md:justify-start gap-0.5 rounded-full p-1 border border-[#DCE2E7] dark:border-white/[0.06] bg-[#F2F4F7] dark:bg-[#1B1B1F] overflow-x-auto no-scrollbar min-w-0"
         >
           {NAV_ITEMS.map((item) => {
             const active = activeView === item.id;
@@ -72,30 +71,38 @@ export function TopBar({
                 type="button"
                 aria-current={active ? 'page' : undefined}
                 onClick={() => onChangeView(item.id)}
-                className={`relative h-16 inline-flex items-center gap-1.5 text-[14px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-[-4px] focus-visible:outline-[#5B5BF0] ${
+                className={`relative flex-1 md:flex-initial justify-center min-h-[34px] px-2.5 sm:px-4 rounded-full inline-flex items-center gap-1.5 text-[12.5px] sm:text-[13.5px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5B5BF0] ${
                   active
-                    ? 'text-[#0F1419] dark:text-white font-semibold'
-                    : 'text-[#4B5563] dark:text-[#9BA6B2] hover:text-[#0F1419] dark:hover:text-white'
+                    ? 'text-[#FFFFFF] dark:text-[#141416] font-semibold'
+                    : 'text-[#4B5563] dark:text-[#8A8F98] hover:text-[#0F1419] dark:hover:text-[#F2F2F3]'
                 }`}
               >
-                <span>{item.label}</span>
+                {active && (
+                  <motion.span
+                    layoutId={reducedMotion ? undefined : 'topbar-nav-pill'}
+                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-full bg-[#0F1419] dark:bg-[#F2F2F3] shadow-xs"
+                  />
+                )}
+                <span className="relative z-10">{item.label}</span>
                 {count !== null && (
-                  <span className="hidden md:inline text-[13px] tabular-nums text-[#4B5563] dark:text-[#9BA6B2]">
+                  <span
+                    className={`relative z-10 hidden md:inline text-[12px] tabular-nums ${
+                      active
+                        ? 'text-white/80 dark:text-[#141416]/75'
+                        : 'text-[#6B7280] dark:text-[#8A8F98]'
+                    }`}
+                  >
                     {count}
                   </span>
                 )}
-                <span
-                  aria-hidden="true"
-                  className={`absolute left-0 right-0 bottom-0 h-[2.5px] rounded-full bg-[#5B5BF0] transition-[opacity,transform] duration-150 ${
-                    active ? 'opacity-100 scale-x-100' : 'opacity-0 scale-x-50'
-                  }`}
-                />
               </button>
             );
           })}
         </nav>
 
-        {/* Zone 3: Quick command menu, theme switch & pill primary CTA */}
+        {/* Zone 3: Quick command menu, theme switch & New summary pill */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {onOpenCommandPalette && (
             <button
@@ -103,7 +110,7 @@ export function TopBar({
               onClick={onOpenCommandPalette}
               aria-label="Open quick command menu (Cmd+K)"
               title="Quick menu (⌘K)"
-              className="hidden lg:inline-flex min-h-[38px] px-3 rounded-full border border-[#D4DBE2] dark:border-white/[0.12] bg-[#F7F8FA] dark:bg-white/[0.04] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-white hover:border-[#5B5BF0]/50 items-center gap-1.5 text-[13px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5B5BF0]"
+              className="hidden lg:inline-flex min-h-[36px] px-3 rounded-full border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F] text-[#374151] dark:text-[#C9CED6] hover:text-[#0F1419] dark:hover:text-[#F2F2F3] hover:border-[#5B5BF0]/50 active:scale-[0.98] items-center gap-1.5 text-[13px] font-medium transition-[color,border-color,transform] duration-150 whitespace-nowrap shrink-0"
             >
               <Command className="w-3.5 h-3.5" aria-hidden="true" />
               <span className="font-mono">K</span>
@@ -115,7 +122,7 @@ export function TopBar({
             onClick={onToggleTheme}
             aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
             title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-            className="w-9 h-9 sm:w-10 sm:h-10 rounded-full text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-white hover:bg-[#EEF2F5] dark:hover:bg-white/[0.08] inline-flex items-center justify-center shrink-0 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5B5BF0]"
+            className="w-9 h-9 rounded-full border border-[#DCE2E7] dark:border-white/[0.08] bg-[#F8F9FB] dark:bg-[#1B1B1F] text-[#374151] dark:text-[#C9CED6] hover:text-[#0F1419] dark:hover:text-[#F2F2F3] active:scale-[0.98] inline-flex items-center justify-center shrink-0 transition-[color,transform] duration-150"
           >
             {theme === 'dark' ? (
               <Sun className="w-4 h-4" aria-hidden="true" />
@@ -128,7 +135,7 @@ export function TopBar({
             type="button"
             onClick={onNewSummary}
             aria-label="New summary"
-            className="min-h-[38px] sm:min-h-[40px] px-3.5 sm:px-4 rounded-full text-[13px] font-semibold bg-[#0F1419] text-white dark:bg-white dark:text-[#0A0B0D] hover:opacity-90 active:scale-[0.98] transition-[opacity,transform] duration-150 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5B5BF0]"
+            className="min-h-[36px] px-3.5 sm:px-4 rounded-full text-[13px] font-semibold bg-[#0F1419] text-white dark:bg-[#F2F2F3] dark:text-[#0B0B0D] hover:opacity-90 active:scale-[0.98] transition-[opacity,transform] duration-150 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4" aria-hidden="true" />
             <span className="hidden sm:inline">New summary</span>

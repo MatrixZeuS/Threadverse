@@ -357,8 +357,15 @@ export function extractRedditThreadText(payload: unknown): string {
         const cleaned = normalizeWhitespace(rawBody);
         if (cleaned && cleaned !== '[deleted]' && cleaned !== '[removed]') {
           const score = typeof child.data.score === 'number' ? child.data.score : 0;
+          const rawAuthor = typeof child.data.author === 'string' ? child.data.author.trim() : '';
+          const authorTag =
+            rawAuthor && rawAuthor !== '[deleted]' && rawAuthor !== '[removed]'
+              ? rawAuthor.startsWith('u/')
+                ? ` ${rawAuthor}:`
+                : ` u/${rawAuthor}:`
+              : '';
           const indent = '  '.repeat(Math.min(depth, 3));
-          lines.push(`${indent}- (${score} pts) ${cleaned}`);
+          lines.push(`${indent}- (${score} pts)${authorTag} ${cleaned}`);
         }
       }
       if (

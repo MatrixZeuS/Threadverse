@@ -6,22 +6,41 @@ import type {
   MentionedItemWithCount,
   RawThreadSummary,
   Sentiment,
+  SummaryLanguage,
   SummaryLength,
   SummaryOptions,
   ThreadImage,
   ThreadSummary,
   ThreadType,
 } from '../types/thread.ts';
+import { buildLanguagePromptRule } from './i18n.ts';
 
 export const MAX_THREAD_CHARS = 40_000;
 
 export const SUMMARY_SYSTEM_PROMPT_BASE =
   'Summarize online discussion threads using ONLY what is in the thread. Never invent facts, names, numbers or quotes. Give more weight to points many commenters repeat or that are well-supported. If the thread doesn\'t contain enough information, say so.';
 
-const LENGTH_RULES: Record<SummaryLength, { maxItems: number; maxWords: number }> = {
-  Brief: { maxItems: 3, maxWords: 20 },
-  Normal: { maxItems: 5, maxWords: 35 },
-  Detailed: { maxItems: 8, maxWords: 50 },
+const LENGTH_RULES: Record<
+  SummaryLength,
+  { maxItems: number; maxWords: number; tldrGuide: string }
+> = {
+  Brief: {
+    maxItems: 4,
+    maxWords: 35,
+    tldrGuide: '2-3 clear sentences summarizing the verdict and core trade-off',
+  },
+  Normal: {
+    maxItems: 7,
+    maxWords: 65,
+    tldrGuide:
+      '4-5 detailed sentences covering the main consensus, runner-ups, price/context details, and key caveats',
+  },
+  Detailed: {
+    maxItems: 10,
+    maxWords: 90,
+    tldrGuide:
+      '5-7 thorough sentences covering full reasoning, specific numbers, runner-ups, and important exceptions',
+  },
 };
 
 const VALID_THREAD_TYPES: ReadonlySet<ThreadType> = new Set([
@@ -66,35 +85,45 @@ export function normalizeWhitespace(text: string): string {
 }
 
 export function buildSummarySystemPrompt(options: SummaryOptions): string {
-  const { maxItems, maxWords } = LENGTH_RULES[options.length];
+  const { maxItems, maxWords, tldrGuide } = LENGTH_RULES[options.length];
   const focusLine = options.focus.trim()
     ? `Prioritize and focus specifically on this angle when relevant: "${options.focus.trim()}".\n`
     : '';
+  const languageRule = buildLanguagePromptRule(options.language);
 
   return `${SUMMARY_SYSTEM_PROMPT_BASE}
 
-Length & conciseness constraints (${options.length}):
-- Include at most ${maxItems} items in each array (agreement, disagreements, mentioned_items, key_quotes, caveats).
-- Keep each bullet, view, note, or sentence concise (around ${maxWords} words max per item).
+${languageRule}
+
+Length & depth constraints (${options.length}):
+- Include up to ${maxItems} thorough items in each array (agreement, disagreements, mentioned_items, key_quotes, caveats) whenever the thread supports them.
+- Write substantive, informative prose rather than terse fragments (up to ~${maxWords} words per item where supported by the thread).
 - Write all descriptive text values in ${options.language}. Keep JSON property names, "thread_type", and "sentiment" enum values strictly in English.
 ${focusLine}
 Return a single JSON object matching this exact schema:
 {
   "title": "short descriptive title",
-  "tldr": "2-3 sentence overview",
+  "tldr": "${tldrGuide}",
   "thread_type": "question | discussion | recommendations | news | rant",
   "agreement_level": 0,
-  "agreement": ["points most commenters agree on"],
-  "disagreements": [{"topic": "...", "sides": ["one view", "other view"]}],
-  "best_answer": {"summary": "...", "why": "..."} or null,
-  "mentioned_items": [{"name": "product, tool or place", "sentiment": "positive | mixed | negative", "note": "why people said so"}],
-  "key_quotes": ["short verbatim quotes from the thread, each under 25 words"],
-  "caveats": ["warnings or missing context"],
+  "agreement": ["well-explained points most commenters agree on, including the reasoning and examples cited"],
+  "disagreements": [{"topic": "...", "sides": ["one detailed view with reasoning", "other detailed view with reasoning"]}],
+  "best_answer": {"summary": "clear consensus answer sentence", "why": "2-3 sentences explaining why commenters chose this, prices/specs mentioned, and who it fits best"} or null,
+  "mentioned_items": [{"name": "product, tool or place", "sentiment": "positive | mixed | negative", "note": "detailed explanation of why commenters praised or criticized it"}],
+  "key_quotes": ["verbatim quotes from the thread, up to 35 words each, copied word-for-word"],
+  "caveats": ["specific warnings, edge cases, or missing context commenters flagged"],
   "action_items": ["practical next steps, checks, or things to verify recommended by commenters (empty array if none apply)"],
   "highlighted_words": ["important keywords, prices, specs, or recurring terms from the thread"],
-  "comparisons": [{"aspect": "Price or build", "options": [{"name": "Option A", "detail": "concise note"}, {"name": "Option B", "detail": "concise note"}]}]
+  "comparisons": [{"aspect": "Price, durability, or feature", "options": [{"name": "Option A", "detail": "thorough comparison note"}, {"name": "Option B", "detail": "thorough comparison note"}]}]
 }
 Note: "agreement_level" must be an integer from 0 to 100 estimating how much commenters agree.`;
+}
+
+export function buildSummaryUserMessage(
+  sourceText: string,
+  language: SummaryLanguage,
+): string {
+  return `${buildLanguagePromptRule(language)}\n\nHere is the discussion thread text:\n\n${sourceText}`;
 }
 
 export function stripCodeFences(raw: string): string {
@@ -432,6 +461,7 @@ export function finalizeSummary(raw: RawThreadSummary, sourceText: string): Thre
     ),
     comparisons: (raw.comparisons ?? []).slice(0, 6),
     estimated_comments: estimateCommentCount(sourceText),
+    ...(raw.language_fallback_note ? { language_fallback_note: raw.language_fallback_note } : {}),
   };
 }
 
@@ -806,14 +836,15 @@ export interface ParsedThreadComment {
   id: string;
   score: number | null;
   author: string | null;
+  timestamp?: string | null;
   depth: number;
   text: string;
 }
 
 /**
- * Parses common discussion comment formats (Reddit flattened lines `- (42 pts) ...`,
- * `[42 pts] ...`, `u/name · 42 points`, or standalone blocks) into structured comment entries
- * for client-side top-voted sorting and evidence browsing.
+ * Parses common discussion comment formats (Reddit flattened lines `- (42 pts) u/name: ...`,
+ * `[42 pts] ...`, `u/name · 42 points · 5h ago`, `u/name (42 pts): ...`, or standalone blocks)
+ * into structured comment entries for top-voted sorting, attribution, and comment display.
  */
 export function parseThreadComments(
   sourceText: string,
@@ -831,22 +862,41 @@ export function parseThreadComments(
     const depth = Math.min(3, Math.floor(leadingSpaces / 2));
     const trimmed = rawLine.trim();
 
-    // Format 1: `- (42 pts) comment text` (Threadwise server link fetcher format)
-    const serverBulletMatch = trimmed.match(/^-\s*\((-?\d+)\s*pts?\)\s+(.+)$/i);
+    // Format 1: `- (42 pts) u/author: comment text` or `- (42 pts) comment text`
+    const serverBulletMatch = trimmed.match(
+      /^-\s*\((-?\d+)\s*pts?\)\s+(?:((?:u\/|@)[A-Za-z0-9_-]+):\s+)?(.+)$/i,
+    );
     if (serverBulletMatch) {
       comments.push({
         id: `c-${i}`,
         score: Number(serverBulletMatch[1]),
-        author: null,
+        author: serverBulletMatch[2] ?? null,
+        timestamp: null,
         depth,
-        text: serverBulletMatch[2].trim(),
+        text: serverBulletMatch[3].trim(),
       });
       continue;
     }
 
-    // Format 2: `u/author · 42 points` or `@author (42 upvotes)` followed by body lines
+    // Format 1b: `u/author (42 pts): comment text` inline single line
+    const inlineAuthorPtsMatch = trimmed.match(
+      /^((?:u\/|@)[A-Za-z0-9_-]+)\s*\((-?\d+)\s*(?:pts?|points|upvotes)\)\s*:\s*(.+)$/i,
+    );
+    if (inlineAuthorPtsMatch) {
+      comments.push({
+        id: `c-${i}`,
+        score: Number(inlineAuthorPtsMatch[2]),
+        author: inlineAuthorPtsMatch[1],
+        timestamp: null,
+        depth,
+        text: inlineAuthorPtsMatch[3].trim(),
+      });
+      continue;
+    }
+
+    // Format 2: `u/author · 42 points · 5h ago` or `@author · 42 upvotes` followed by body lines
     const headerMatch = trimmed.match(
-      /^((?:u\/|@)[A-Za-z0-9_-]+)\s*[·•|-]\s*(-?\d+)\s*(?:pts?|points|upvotes)/i,
+      /^((?:u\/|@)[A-Za-z0-9_-]+)\s*[·•|-]\s*(-?\d+)\s*(?:pts?|points|upvotes)(?:\s*[·•|-]\s*(.+))?$/i,
     );
     if (headerMatch) {
       const bodyParts: string[] = [];
@@ -856,6 +906,9 @@ export function parseThreadComments(
         if (
           !nextLine ||
           /^((?:u\/|@)[A-Za-z0-9_-]+)\s*[·•|-]/i.test(nextLine) ||
+          /^((?:u\/|@)[A-Za-z0-9_-]+)\s*\((-?\d+)\s*(?:pts?|points|upvotes)\)\s*:/i.test(
+            nextLine,
+          ) ||
           /^-\s*\((-?\d+)\s*pts?\)/i.test(nextLine)
         ) {
           break;
@@ -868,6 +921,7 @@ export function parseThreadComments(
           id: `c-${i}`,
           score: Number(headerMatch[2]),
           author: headerMatch[1],
+          timestamp: headerMatch[3] ? headerMatch[3].trim() : null,
           depth,
           text: bodyParts.join(' '),
         });
@@ -876,13 +930,33 @@ export function parseThreadComments(
       }
     }
 
-    // Format 3: Fallback substantive lines (ignore short metadata headers)
-    if (trimmed.length >= 28 && !/^Comments:\s*$/i.test(trimmed)) {
+    // Format 3: Inline `u/author: text` without points
+    const bareAuthorMatch = trimmed.match(/^((?:u\/|@)[A-Za-z0-9_-]+):\s+(.{20,})$/);
+    if (bareAuthorMatch) {
+      comments.push({
+        id: `c-${i}`,
+        score: null,
+        author: bareAuthorMatch[1],
+        timestamp: null,
+        depth,
+        text: bareAuthorMatch[2].trim(),
+      });
+      continue;
+    }
+
+    // Format 4: Fallback substantive lines (ignore short metadata headers)
+    if (
+      trimmed.length >= 28 &&
+      !/^Comments:\s*$/i.test(trimmed) &&
+      !/^Posted by\s+/i.test(trimmed) &&
+      !/^[-=]{3,}$/.test(trimmed)
+    ) {
       const inlinePts = trimmed.match(/\[(-?\d+)\s*(?:pts?|points|upvotes)\]/i);
       comments.push({
         id: `c-${i}`,
         score: inlinePts ? Number(inlinePts[1]) : null,
         author: null,
+        timestamp: null,
         depth,
         text: trimmed.replace(/\[(-?\d+)\s*(?:pts?|points|upvotes)\]\s*/i, '').trim(),
       });
@@ -901,4 +975,32 @@ export function sortCommentsByTopScore(
     return scoreB - scoreA;
   });
 }
+
+export function findCommentAttribution(
+  quote: string,
+  comments: ParsedThreadComment[],
+): ParsedThreadComment | null {
+  const cleanQuote = normalizeWhitespace(stripOuterQuotes(quote)).toLowerCase();
+  if (cleanQuote.length < 6 || comments.length === 0) return null;
+
+  for (const comment of comments) {
+    const cleanText = normalizeWhitespace(comment.text).toLowerCase();
+    if (cleanText.includes(cleanQuote)) {
+      return comment;
+    }
+  }
+
+  // Fallback: match significant prefix/substring (in case quote trims punctuation)
+  const prefix = cleanQuote.slice(0, Math.min(40, cleanQuote.length));
+  if (prefix.length >= 16) {
+    for (const comment of comments) {
+      const cleanText = normalizeWhitespace(comment.text).toLowerCase();
+      if (cleanText.includes(prefix)) {
+        return comment;
+      }
+    }
+  }
+  return null;
+}
+
 

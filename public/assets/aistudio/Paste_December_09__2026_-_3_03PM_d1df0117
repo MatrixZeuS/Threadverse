@@ -1,0 +1,530 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Threadwise Hybrid — Results (Dark)</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Instrument Sans"', 'system-ui', 'sans-serif'],
+            serif: ['"Newsreader"', 'Georgia', 'serif'],
+          },
+          fontSize: {
+            reading: ['18px', { lineHeight: '1.65' }],
+          },
+          colors: {
+            page: '#0B0B0D',
+            frame: '#141416',
+            tile: '#1B1B1F',
+            ink: '#F4F4F6',
+            serifBody: '#D5DAE0',
+            muted: '#A1A1AA',
+            accentBlue: '#3B82F6',
+            accentGreen: '#22C55E',
+            accentAmber: '#F59E0B',
+            accentPink: '#EC4899',
+            accentOrange: '#F97316',
+            accentViolet: '#8B5CF6',
+          }
+        }
+      }
+    }
+  </script>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@300;400;500;600;700&amp;family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    body {
+      font-family: 'Instrument Sans', system-ui, sans-serif;
+      background-color: #0B0B0D;
+      color: #F4F4F6;
+    }
+    .app-frame {
+      background-color: #141416;
+      border-radius: 32px;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55);
+    }
+    .rail-tile {
+      background: linear-gradient(180deg, #1E1E23 0%, #1B1B1F 100%);
+      border-radius: 24px;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.28);
+    }
+    .glossy-pill {
+      background: linear-gradient(180deg, #F4F4F6 0%, #D4D4D8 100%);
+      color: #141416;
+      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
+    }
+    .hatched-blue {
+      background-color: rgba(59, 130, 246, 0.22);
+      background-image: repeating-linear-gradient(-45deg, rgba(96, 165, 250, 0.58) 0px, rgba(96, 165, 250, 0.58) 2px, transparent 2px, transparent 6px);
+      box-shadow: 0 0 16px rgba(59, 130, 246, 0.16);
+    }
+    .hatched-green {
+      background-color: rgba(34, 197, 94, 0.22);
+      background-image: repeating-linear-gradient(-45deg, rgba(74, 222, 128, 0.6) 0px, rgba(74, 222, 128, 0.6) 2px, transparent 2px, transparent 6px);
+      box-shadow: 0 0 14px rgba(34, 197, 94, 0.18);
+    }
+    .hatched-pink {
+      background-color: rgba(236, 72, 153, 0.22);
+      background-image: repeating-linear-gradient(-45deg, rgba(244, 114, 182, 0.6) 0px, rgba(244, 114, 182, 0.6) 2px, transparent 2px, transparent 6px);
+      box-shadow: 0 0 14px rgba(236, 72, 153, 0.18);
+    }
+    .hatched-orange {
+      background-color: rgba(249, 115, 22, 0.22);
+      background-image: repeating-linear-gradient(-45deg, rgba(251, 146, 60, 0.6) 0px, rgba(251, 146, 60, 0.6) 2px, transparent 2px, transparent 6px);
+    }
+    .hero-mesh {
+      background:
+        linear-gradient(180deg, rgba(15, 23, 42, 0.36) 0%, rgba(15, 23, 42, 0.44) 100%),
+        radial-gradient(circle at 18% 15%, rgba(217, 119, 6, 0.9) 0%, transparent 48%),
+        radial-gradient(circle at 82% 22%, rgba(194, 65, 12, 0.94) 0%, transparent 52%),
+        radial-gradient(circle at 35% 88%, rgba(30, 58, 138, 0.96) 0%, transparent 62%),
+        radial-gradient(circle at 85% 85%, rgba(37, 99, 235, 0.88) 0%, transparent 55%),
+        linear-gradient(135deg, #B45309 0%, #C2410C 42%, #1E3A8A 100%);
+    }
+    .hero-grain {
+      background-image: radial-gradient(rgba(255, 255, 255, 0.18) 0.75px, transparent 0.75px);
+      background-size: 4px 4px;
+      opacity: 0.35;
+      mix-blend-mode: overlay;
+    }
+  </style>
+</head>
+<body class="min-h-[1024px] bg-page p-4 md:p-6 antialiased" data-stitch-vh="min-h-[1024px]===min-h-screen">
+  <div class="app-frame max-w-[1280px] mx-auto p-6 flex flex-col gap-6">
+    <!-- Top Bar -->
+    <header class="flex items-center justify-between gap-4 pb-2 border-b border-white/[0.07]">
+      <div class="flex items-center gap-2.5">
+        <div class="w-8 h-8 rounded-xl bg-tile border border-white/10 flex items-center justify-center">
+          <svg class="w-4 h-4" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M4 5.5H13.5C15 5.5 16 6.5 16 8" stroke="#F4F4F6" stroke-width="1.8" stroke-linecap="round"></path>
+            <path d="M4 10H16" stroke="#F97316" stroke-width="2" stroke-linecap="round"></path>
+            <path d="M4 14.5H12.5C14 14.5 15 13.5 15 12" stroke="#F4F4F6" stroke-width="1.8" stroke-linecap="round"></path>
+          </svg>
+        </div>
+        <span class="text-[19px] font-semibold tracking-tight text-ink">Threadwise</span>
+      </div>
+
+      <nav aria-label="Primary" class="hidden md:flex items-center gap-1 bg-tile border border-white/[0.06] rounded-full p-1">
+        <a href="#" class="px-4 py-1.5 rounded-full text-[14px] font-medium text-muted hover:text-ink transition-colors">Search</a>
+        <a href="#" aria-current="page" class="glossy-pill px-4 py-1.5 rounded-full text-[14px] font-semibold">Summarize</a>
+        <a href="#" class="px-4 py-1.5 rounded-full text-[14px] font-medium text-muted hover:text-ink transition-colors">Saved</a>
+        <a href="#" class="px-4 py-1.5 rounded-full text-[14px] font-medium text-muted hover:text-ink transition-colors">Bookmarks</a>
+      </nav>
+
+      <div class="flex items-center gap-2.5">
+        <button type="button" aria-label="Search threads" class="w-9 h-9 rounded-full bg-tile border border-white/10 flex items-center justify-center text-ink hover:bg-neutral-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accentBlue">
+          <span class="material-symbols-outlined text-[18px]">search</span>
+        </button>
+        <button type="button" aria-label="Notifications" class="w-9 h-9 rounded-full bg-tile border border-white/10 flex items-center justify-center text-ink hover:bg-neutral-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accentBlue">
+          <span class="material-symbols-outlined text-[18px]">notifications</span>
+        </button>
+        <div class="w-9 h-9 rounded-full bg-orange-700 text-white text-[13px] font-semibold flex items-center justify-center border border-white/20">AK</div>
+      </div>
+    </header>
+
+    <!-- 3-Column Hybrid Layout -->
+    <div class="grid grid-cols-1 lg:grid-cols-[224px_minmax(0,1fr)_316px] gap-6 items-start">
+      <!-- Left Rail: Recent threads -->
+      <aside class="flex flex-col gap-3">
+        <div class="flex items-center justify-between px-1">
+          <h2 class="text-[14px] font-semibold text-ink">Recent threads</h2>
+          <span class="text-[12px] text-muted tabular-nums">12</span>
+        </div>
+
+        <div class="relative">
+          <label for="filter-threads-dark" class="sr-only">Filter threads</label>
+          <span class="material-symbols-outlined text-[16px] text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none">search</span>
+          <input id="filter-threads-dark" type="text" placeholder="Filter threads..." class="w-full rounded-full bg-tile border border-white/10 pl-9 pr-3 py-1.5 text-[13px] text-ink placeholder:text-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-accentBlue">
+        </div>
+
+        <div class="flex flex-col divide-y divide-white/[0.07]">
+          <a href="#" class="py-3 pl-3 pr-2 border-l-[3px] border-indigo-400 bg-white/[0.04] rounded-r-xl flex items-start gap-2.5">
+            <div class="w-7 h-7 rounded-full bg-blue-500/20 text-blue-300 flex items-center justify-center shrink-0 mt-0.5">
+              <span class="material-symbols-outlined text-[15px]">chair</span>
+            </div>
+            <div class="flex flex-col gap-0.5 min-w-0">
+              <span class="text-[13.5px] font-semibold text-ink leading-snug line-clamp-2">Best ergonomic office chair under $200</span>
+              <span class="text-[12px] text-muted truncate">Used Herman Miller Aeron</span>
+              <span class="text-[11.5px] text-muted tabular-nums">2m ago · reddit · 42 comments</span>
+            </div>
+          </a>
+
+          <a href="#" class="py-3 pl-3 pr-2 border-l-[3px] border-transparent hover:bg-white/[0.03] rounded-r-xl flex items-start gap-2.5 transition-colors">
+            <div class="w-7 h-7 rounded-full bg-emerald-500/20 text-emerald-300 flex items-center justify-center shrink-0 mt-0.5">
+              <span class="material-symbols-outlined text-[15px]">laptop_mac</span>
+            </div>
+            <div class="flex flex-col gap-0.5 min-w-0">
+              <span class="text-[13.5px] font-medium text-ink leading-snug line-clamp-2">Refurbished ThinkPad vs M1 MacBook Air</span>
+              <span class="text-[12px] text-muted truncate">M1 Air for battery &amp; screen</span>
+              <span class="text-[11.5px] text-muted tabular-nums">1h ago · hn · 118 comments</span>
+            </div>
+          </a>
+
+          <a href="#" class="py-3 pl-3 pr-2 border-l-[3px] border-transparent hover:bg-white/[0.03] rounded-r-xl flex items-start gap-2.5 transition-colors">
+            <div class="w-7 h-7 rounded-full bg-orange-500/20 text-orange-300 flex items-center justify-center shrink-0 mt-0.5">
+              <span class="material-symbols-outlined text-[15px]">coffee</span>
+            </div>
+            <div class="flex flex-col gap-0.5 min-w-0">
+              <span class="text-[13.5px] font-medium text-ink leading-snug line-clamp-2">Manual espresso grinder under $150</span>
+              <span class="text-[12px] text-muted truncate">1Zpresso J-Max or Kingrinder K6</span>
+              <span class="text-[11.5px] text-muted tabular-nums">1d ago · reddit · 64 comments</span>
+            </div>
+          </a>
+
+          <a href="#" class="py-3 pl-3 pr-2 border-l-[3px] border-transparent hover:bg-white/[0.03] rounded-r-xl flex items-start gap-2.5 transition-colors">
+            <div class="w-7 h-7 rounded-full bg-pink-500/20 text-pink-300 flex items-center justify-center shrink-0 mt-0.5">
+              <span class="material-symbols-outlined text-[15px]">headphones</span>
+            </div>
+            <div class="flex flex-col gap-0.5 min-w-0">
+              <span class="text-[13.5px] font-medium text-ink leading-snug line-clamp-2">Open-back headphones for home studio</span>
+              <span class="text-[12px] text-muted truncate">Sennheiser HD 600 on sale</span>
+              <span class="text-[11.5px] text-muted tabular-nums">3d ago · reddit · 91 comments</span>
+            </div>
+          </a>
+        </div>
+      </aside>
+
+      <!-- Center: Text-first reading column -->
+      <main class="flex flex-col min-w-0 px-1 lg:px-3">
+        <div class="flex items-center justify-between gap-3 pb-3">
+          <div class="flex items-center gap-2.5 text-[13px] text-muted">
+            <div class="w-7 h-7 rounded-full bg-violet-600 text-white text-[11px] font-semibold flex items-center justify-center shrink-0">G</div>
+            <span><strong class="font-medium text-ink">recommendations</strong> · answered by Gemini · 42 comments analyzed</span>
+          </div>
+          <span class="text-[13px] text-muted shrink-0">2m ago</span>
+        </div>
+
+        <h1 class="text-[32px] font-bold tracking-tight leading-tight text-ink pb-3 text-balance">Best ergonomic office chair under $200</h1>
+
+        <p class="font-serif text-reading text-serifBody max-w-[70ch] pb-6 text-pretty">
+          Most commenters advise against buying a brand-new budget mesh chair under $200 because the foam and gas cylinders wear out within a year. Instead, the thread strongly favors hunting for a used Herman Miller Aeron or Steelcase Leap from office liquidators. If buying new is a must, the Staples Hyken is the fallback pick, provided you are under 5&#39;9&#34; or remove the headrest.
+        </p>
+
+        <!-- Best answer hero card -->
+        <section class="pb-7">
+          <div class="hero-mesh rounded-3xl p-6 text-white relative overflow-hidden flex flex-col gap-3 shadow-lg">
+            <div class="hero-grain absolute inset-0 pointer-events-none"></div>
+            <div class="w-36 h-36 rounded-full bg-white/15 backdrop-blur-md border border-white/25 absolute -bottom-10 -right-8 pointer-events-none"></div>
+
+            <div class="relative z-10 flex items-center justify-between">
+              <span class="px-3 py-1 rounded-full bg-neutral-950/35 backdrop-blur-md border border-white/25 text-[13px] font-medium inline-flex items-center gap-1.5">
+                <span class="material-symbols-outlined text-[15px]">lightbulb</span>
+                Best answer
+              </span>
+              <span class="text-[12px] text-white/90 font-medium">Top consensus pick</span>
+            </div>
+
+            <div class="relative z-10 flex flex-col gap-1.5">
+              <div class="text-[64px] leading-none font-light tracking-tight tabular-nums">$250</div>
+              <h2 class="text-[20px] font-semibold leading-snug">A used Herman Miller Aeron is the best long-term pick.</h2>
+              <p class="text-[14px] text-white/90 leading-relaxed max-w-[56ch]">Frequently recommended at $250 to $500 and reported to last many years.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- What people agree on -->
+        <section class="py-6 border-t border-white/[0.08] flex flex-col gap-3.5">
+          <div class="flex items-center gap-2.5">
+            <span class="w-7 h-7 rounded-lg bg-emerald-500/20 text-emerald-300 flex items-center justify-center">
+              <span class="material-symbols-outlined text-[17px]">check_circle</span>
+            </span>
+            <h2 class="text-[18px] font-bold text-ink">What people agree on</h2>
+          </div>
+          <ul class="font-serif text-reading text-serifBody max-w-[70ch] flex flex-col gap-2.5 pl-5 list-disc">
+            <li>Used commercial chairs outlast new sub-$200 Amazon chairs by five to ten years.</li>
+            <li>Office liquidators and local classifieds are the most reliable places to find $200–$300 Aerons.</li>
+            <li>Lumbar support and seat-pan depth matter far more than a tall headrest for eight-hour days.</li>
+          </ul>
+        </section>
+
+        <!-- Where they disagree -->
+        <section class="py-6 border-t border-white/[0.08] flex flex-col gap-4">
+          <div class="flex items-center gap-2.5">
+            <span class="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-300 flex items-center justify-center">
+              <span class="material-symbols-outlined text-[17px]">balance</span>
+            </span>
+            <h2 class="text-[18px] font-bold text-ink">Where they disagree</h2>
+          </div>
+
+          <div class="flex flex-col gap-4">
+            <div class="flex flex-col gap-2">
+              <h3 class="text-[15px] font-semibold text-ink">Buying a new Staples Hyken vs hunting for a used Aeron</h3>
+              <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-2.5">
+                <div class="rounded-2xl bg-blue-500/10 border border-blue-400/25 p-3.5 text-[13.5px] text-serifBody leading-snug">
+                  <span class="font-semibold text-blue-300 block mb-0.5">Used Aeron camp</span>
+                  Even a 10-year-old Aeron has replaceable mesh and better pelvic support.
+                </div>
+                <span class="px-2 py-0.5 rounded-full bg-tile border border-white/15 text-[11px] font-semibold text-muted mx-auto">vs</span>
+                <div class="rounded-2xl bg-orange-500/10 border border-orange-400/25 p-3.5 text-[13.5px] text-serifBody leading-snug">
+                  <span class="font-semibold text-orange-300 block mb-0.5">New Hyken camp</span>
+                  Comes with a 7-year warranty and ships to your door for $160 on sale.
+                </div>
+              </div>
+            </div>
+
+            <div class="flex flex-col gap-2">
+              <h3 class="text-[15px] font-semibold text-ink">Headrest suitability for taller vs shorter users</h3>
+              <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-2.5">
+                <div class="rounded-2xl bg-blue-500/10 border border-blue-400/25 p-3.5 text-[13.5px] text-serifBody leading-snug">
+                  <span class="font-semibold text-blue-300 block mb-0.5">5&#39;8&#34; and under</span>
+                  Hits the back of the head cleanly when leaning back during calls.
+                </div>
+                <span class="px-2 py-0.5 rounded-full bg-tile border border-white/15 text-[11px] font-semibold text-muted mx-auto">vs</span>
+                <div class="rounded-2xl bg-orange-500/10 border border-orange-400/25 p-3.5 text-[13.5px] text-serifBody leading-snug">
+                  <span class="font-semibold text-orange-300 block mb-0.5">5&#39;10&#34; and taller</span>
+                  Pushes into the shoulders unless you do the upside-down bracket mod.
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Key quotes -->
+        <section class="py-6 border-t border-white/[0.08] flex flex-col gap-4">
+          <div class="flex items-center gap-2.5">
+            <span class="w-7 h-7 rounded-lg bg-violet-500/20 text-violet-300 flex items-center justify-center">
+              <span class="material-symbols-outlined text-[17px]">format_quote</span>
+            </span>
+            <h2 class="text-[18px] font-bold text-ink">Key quotes</h2>
+          </div>
+
+          <div class="flex flex-col gap-4 max-w-[70ch]">
+            <blockquote class="flex flex-col gap-1">
+              <p class="font-serif italic text-reading text-serifBody">
+                &#34;Bought a <mark class="bg-amber-400/20 text-amber-100 px-1 rounded">2014 Aeron from an office liquidator for $260</mark> and it still feels brand new after three years of remote work.&#34;
+              </p>
+              <div class="flex items-center gap-3 text-[13px] text-muted">
+                <span>u/ergo_desk</span>
+                <a href="#" class="text-blue-400 font-medium hover:underline">Verify</a>
+              </div>
+            </blockquote>
+
+            <blockquote class="flex flex-col gap-1">
+              <p class="font-serif italic text-reading text-serifBody">
+                &#34;The <mark class="bg-amber-400/20 text-amber-100 px-1 rounded">Hyken mesh sags after 18 months</mark> if you sit in it eight hours a day, though Staples replaced mine once under warranty.&#34;
+              </p>
+              <div class="flex items-center gap-3 text-[13px] text-muted">
+                <span>u/wfh_bench</span>
+                <a href="#" class="text-blue-400 font-medium hover:underline">Verify</a>
+              </div>
+            </blockquote>
+          </div>
+        </section>
+
+        <!-- Caveats -->
+        <section class="py-6 border-t border-white/[0.08] flex flex-col gap-3">
+          <div class="flex items-center gap-2.5">
+            <span class="w-7 h-7 rounded-lg bg-rose-500/20 text-rose-300 flex items-center justify-center">
+              <span class="material-symbols-outlined text-[17px]">warning</span>
+            </span>
+            <h2 class="text-[18px] font-bold text-ink">Caveats</h2>
+          </div>
+          <ul class="text-[14.5px] text-serifBody leading-relaxed flex flex-col gap-2 pl-5 list-disc">
+            <li>Used Aeron prices jump above $400 outside major metro areas.</li>
+            <li>Size B fits most people, but taller or broader users need Size C.</li>
+            <li>Secondhand local buys carry no factory warranty if the cylinder fails.</li>
+          </ul>
+        </section>
+
+        <!-- Muted action row -->
+        <div class="py-4 border-t border-white/[0.08] flex items-center gap-4 text-[13.5px] font-medium text-muted">
+          <button type="button" class="inline-flex items-center gap-1.5 hover:text-ink transition-colors">
+            <span class="material-symbols-outlined text-[17px]">content_copy</span>
+            <span>Copy</span>
+          </button>
+          <button type="button" class="inline-flex items-center gap-1.5 hover:text-ink transition-colors">
+            <span class="material-symbols-outlined text-[17px]">download</span>
+            <span>Download .md</span>
+          </button>
+          <button type="button" class="inline-flex items-center gap-1.5 hover:text-ink transition-colors">
+            <span class="material-symbols-outlined text-[17px]">share</span>
+            <span>Share</span>
+          </button>
+        </div>
+
+        <!-- Ask something -->
+        <section class="py-6 border-t border-white/[0.08] flex flex-col gap-5">
+          <h2 class="text-[16px] font-semibold text-ink">Ask something about this thread</h2>
+
+          <div class="flex items-center gap-2 bg-tile rounded-full border border-white/10 px-4 py-2">
+            <span class="material-symbols-outlined text-[18px] text-violet-400">auto_awesome</span>
+            <label for="ask-thread-dark" class="sr-only">Ask something about this thread</label>
+            <input id="ask-thread-dark" type="text" placeholder="Ask a follow-up question..." class="w-full border-0 bg-transparent p-0 text-[14px] text-ink placeholder:text-muted focus:outline-none focus:ring-0 focus-visible:ring-2 focus-visible:ring-accentBlue rounded">
+            <button type="button" aria-label="Send question" class="w-7 h-7 rounded-full bg-white text-page flex items-center justify-center shrink-0 hover:bg-neutral-200 transition-colors">
+              <span class="material-symbols-outlined text-[15px]">arrow_upward</span>
+            </button>
+          </div>
+
+          <div class="flex flex-col gap-4">
+            <div class="border-l-2 border-white/15 pl-4 flex flex-col gap-1.5">
+              <div class="text-[14px] font-semibold text-ink">What should I inspect before buying a used Aeron?</div>
+              <p class="font-serif text-[16px] leading-relaxed text-serifBody max-w-[66ch]">
+                Commenters recommend testing the pneumatic height cylinder for slow sinking, checking the front foam pad under the mesh, and verifying the size dots inside the top lip of the backrest.
+              </p>
+            </div>
+
+            <div class="border-l-2 border-white/15 pl-4 flex flex-col gap-1.5">
+              <div class="text-[14px] font-semibold text-ink">Does the Staples Hyken come in a taller backrest version?</div>
+              <p class="text-[14px] text-muted italic">The thread doesn&#39;t say.</p>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Right Rail: 3 Bento Tiles -->
+      <aside class="flex flex-col gap-5">
+        <article class="rail-tile p-5 flex flex-col gap-4">
+          <div class="flex items-center justify-between">
+            <h2 class="text-[18px] font-medium text-ink">Agreement</h2>
+            <button type="button" aria-label="Tile options" class="w-8 h-8 rounded-full bg-white/[0.06] border border-white/10 flex items-center justify-center text-muted hover:text-ink">
+              <span class="material-symbols-outlined text-[18px]">more_horiz</span>
+            </button>
+          </div>
+
+          <div class="flex items-center gap-3">
+            <span class="text-[64px] leading-none font-light tracking-tight text-ink tabular-nums">78%</span>
+            <span class="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-[12px] font-medium inline-flex items-center gap-1">
+              <span class="material-symbols-outlined text-[14px]">check_circle</span>
+              high consensus
+            </span>
+          </div>
+
+          <div class="flex flex-col gap-3">
+            <div class="flex flex-col gap-1">
+              <div class="flex justify-between text-[13px]"><span class="font-medium text-ink">Budget new chairs fail early</span><span class="text-muted tabular-nums">84%</span></div>
+              <div class="h-2.5 rounded-full bg-white/[0.06] overflow-hidden"><div class="h-full w-[84%] rounded-full hatched-green"></div></div>
+            </div>
+            <div class="flex flex-col gap-1">
+              <div class="flex justify-between text-[13px]"><span class="font-medium text-ink">Used premium lasts years</span><span class="text-muted tabular-nums">76%</span></div>
+              <div class="h-2.5 rounded-full bg-white/[0.06] overflow-hidden"><div class="h-full w-[76%] rounded-full hatched-blue"></div></div>
+            </div>
+            <div class="flex flex-col gap-1">
+              <div class="flex justify-between text-[13px]"><span class="font-medium text-ink">Headrests are hit or miss</span><span class="text-muted tabular-nums">61%</span></div>
+              <div class="h-2.5 rounded-full bg-white/[0.06] overflow-hidden"><div class="h-full w-[61%] rounded-full hatched-pink"></div></div>
+            </div>
+          </div>
+        </article>
+
+        <article class="rail-tile p-5 flex flex-col gap-4">
+          <div class="flex items-center justify-between">
+            <h2 class="text-[18px] font-medium text-ink">Mentioned in thread</h2>
+            <button type="button" aria-label="Tile options" class="w-8 h-8 rounded-full bg-white/[0.06] border border-white/10 flex items-center justify-center text-muted hover:text-ink">
+              <span class="material-symbols-outlined text-[18px]">more_horiz</span>
+            </button>
+          </div>
+
+          <div class="flex flex-col gap-3.5">
+            <div class="flex flex-col gap-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2.5 min-w-0">
+                  <div class="w-8 h-8 rounded-full bg-blue-600 text-white text-[12px] font-semibold flex items-center justify-center shrink-0">HM</div>
+                  <div class="flex flex-col min-w-0">
+                    <span class="text-[13.5px] font-medium text-ink truncate">Herman Miller Aeron</span>
+                    <span class="text-[12px] text-muted tabular-nums">mentioned 9 times</span>
+                  </div>
+                </div>
+                <span class="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-[11.5px] font-medium inline-flex items-center gap-1 shrink-0">
+                  <span class="material-symbols-outlined text-[13px]">thumb_up</span>
+                  Positive
+                </span>
+              </div>
+              <div class="h-2 rounded-full bg-white/[0.06] overflow-hidden"><div class="h-full w-[88%] rounded-full hatched-green"></div></div>
+            </div>
+
+            <div class="flex flex-col gap-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2.5 min-w-0">
+                  <div class="w-8 h-8 rounded-full bg-orange-700 text-white text-[12px] font-semibold flex items-center justify-center shrink-0">SH</div>
+                  <div class="flex flex-col min-w-0">
+                    <span class="text-[13.5px] font-medium text-ink truncate">Staples Hyken</span>
+                    <span class="text-[12px] text-muted tabular-nums">mentioned 6 times</span>
+                  </div>
+                </div>
+                <span class="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-300 text-[11.5px] font-medium inline-flex items-center gap-1 shrink-0">
+                  <span class="material-symbols-outlined text-[13px]">balance</span>
+                  Mixed
+                </span>
+              </div>
+              <div class="h-2 rounded-full bg-white/[0.06] overflow-hidden"><div class="h-full w-[58%] rounded-full hatched-orange"></div></div>
+            </div>
+
+            <div class="flex flex-col gap-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2.5 min-w-0">
+                  <div class="w-8 h-8 rounded-full bg-pink-600 text-white text-[12px] font-semibold flex items-center justify-center shrink-0">SC</div>
+                  <div class="flex flex-col min-w-0">
+                    <span class="text-[13.5px] font-medium text-ink truncate">Steelcase</span>
+                    <span class="text-[12px] text-muted tabular-nums">mentioned 2 times</span>
+                  </div>
+                </div>
+                <span class="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-[11.5px] font-medium inline-flex items-center gap-1 shrink-0">
+                  <span class="material-symbols-outlined text-[13px]">thumb_up</span>
+                  Positive
+                </span>
+              </div>
+              <div class="h-2 rounded-full bg-white/[0.06] overflow-hidden"><div class="h-full w-[32%] rounded-full hatched-blue"></div></div>
+            </div>
+          </div>
+        </article>
+
+        <article class="rail-tile p-5 flex flex-col gap-4">
+          <div class="flex items-center justify-between">
+            <h2 class="text-[18px] font-medium text-ink">Thread stats</h2>
+            <button type="button" aria-label="Tile options" class="w-8 h-8 rounded-full bg-white/[0.06] border border-white/10 flex items-center justify-center text-muted hover:text-ink">
+              <span class="material-symbols-outlined text-[18px]">more_horiz</span>
+            </button>
+          </div>
+
+          <div class="flex items-end justify-between gap-3">
+            <div class="flex flex-col">
+              <span class="text-[56px] leading-none font-light tracking-tight text-ink tabular-nums">42</span>
+              <span class="text-[13px] text-muted">comments analyzed</span>
+            </div>
+            <div class="flex items-end gap-1" aria-hidden="true">
+              <div class="flex flex-col gap-1"><span class="w-2 h-2 rounded-full bg-emerald-400/35"></span></div>
+              <div class="flex flex-col gap-1"><span class="w-2 h-2 rounded-full bg-emerald-400/50"></span><span class="w-2 h-2 rounded-full bg-emerald-400/50"></span></div>
+              <div class="flex flex-col gap-1"><span class="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(74,222,128,0.5)]"></span><span class="w-2 h-2 rounded-full bg-emerald-400"></span><span class="w-2 h-2 rounded-full bg-emerald-400"></span><span class="w-2 h-2 rounded-full bg-emerald-400"></span></div>
+              <div class="flex flex-col gap-1"><span class="w-2 h-2 rounded-full bg-emerald-400/70"></span><span class="w-2 h-2 rounded-full bg-emerald-400/70"></span><span class="w-2 h-2 rounded-full bg-emerald-400/70"></span></div>
+              <div class="flex flex-col gap-1"><span class="w-2 h-2 rounded-full bg-emerald-400/40"></span></div>
+            </div>
+          </div>
+
+          <div class="flex items-end justify-between gap-3 pt-3 border-t border-white/[0.08]">
+            <div class="flex flex-col">
+              <span class="text-[36px] leading-none font-light tracking-tight text-ink tabular-nums">2</span>
+              <span class="text-[13px] text-muted">disagreements</span>
+            </div>
+            <div class="flex items-end gap-1" aria-hidden="true">
+              <div class="flex flex-col gap-1"><span class="w-2 h-2 rounded-full bg-blue-400/40"></span><span class="w-2 h-2 rounded-full bg-blue-400/40"></span></div>
+              <div class="flex flex-col gap-1"><span class="w-2 h-2 rounded-full bg-blue-400 shadow-[0_0_8px_rgba(96,165,250,0.5)]"></span><span class="w-2 h-2 rounded-full bg-blue-400"></span><span class="w-2 h-2 rounded-full bg-blue-400"></span></div>
+              <div class="flex flex-col gap-1"><span class="w-2 h-2 rounded-full bg-blue-400/50"></span></div>
+              <div class="flex flex-col gap-1"><span class="w-2 h-2 rounded-full bg-blue-400"></span><span class="w-2 h-2 rounded-full bg-blue-400"></span></div>
+            </div>
+          </div>
+
+          <div class="text-[12.5px] text-muted flex items-center justify-between pt-2 border-t border-white/[0.08]">
+            <span>Provider</span>
+            <span class="font-medium text-ink">Gemini 2.5</span>
+          </div>
+        </article>
+      </aside>
+    </div>
+  </div>
+
+
+</body></html>

@@ -4,6 +4,7 @@ import {
   MAX_THREAD_CHARS,
   buildSuggestedQuestions,
   buildSummarySystemPrompt,
+  buildSummaryUserMessage,
   countAndFilterMentions,
   countItemOccurrences,
   estimateCommentCount,
@@ -14,6 +15,7 @@ import {
   filterVerifiedKeywords,
   filterVerifiedQuotes,
   finalizeSummary,
+  findCommentAttribution,
   formatSummaryJson,
   formatSummaryMarkdown,
   formatSummaryPlainText,
@@ -24,6 +26,12 @@ import {
   splitTextByHighlightTerms,
   truncateThreadInput,
 } from './threadParser';
+import {
+  buildLanguagePromptRule,
+  LANGUAGE_BCP47,
+  LOCALIZED_LABELS,
+  measureTargetScriptRatio,
+} from './i18n';
 import {
   addHistoryEntry,
   addSearchHistoryItem,
@@ -165,8 +173,8 @@ test('buildSummarySystemPrompt injects length, language, and focus rules', () =>
     language: 'Kannada',
     focus: 'only things under ₹20,000',
   });
-  assert.match(prompt, /at most 8 items/);
-  assert.match(prompt, /50 words/);
+  assert.match(prompt, /up to 10 thorough items/);
+  assert.match(prompt, /90 words/);
   assert.match(prompt, /in Kannada/);
   assert.match(prompt, /only things under ₹20,000/);
 });
@@ -388,28 +396,38 @@ test('formatSummaryJson serializes provider, summary fields, and optional images
   assert.equal(parsed.images[0].url, 'https://i.redd.it/a.png');
 });
 
-test('parseThreadComments and sortCommentsByTopScore parse scores, authors, and sort descending', () => {
+test('parseThreadComments, sortCommentsByTopScore, and findCommentAttribution parse authors, timestamps, scores, and match quotes', () => {
   const sample = [
     'Comments:',
-    '- (14 pts) Check the warranty before buying refurbished units.',
-    '  - (87 pts) Featherlite service center replaced my gas lift free within two days.',
-    'u/ergo_dev · 125 points',
+    '- (14 pts) u/warranty_check: Check the warranty before buying refurbished units.',
+    '  - (87 pts) u/featherlite_fan: Featherlite service center replaced my gas lift free within two days.',
+    'u/ergo_dev · 125 points · 3h ago',
     'Always prioritize lumbar support over an RGB gaming chair.',
   ].join('\n');
 
   const parsed = parseThreadComments(sample);
   assert.equal(parsed.length, 3);
   assert.equal(parsed[0].score, 14);
+  assert.equal(parsed[0].author, 'u/warranty_check');
   assert.equal(parsed[1].score, 87);
+  assert.equal(parsed[1].author, 'u/featherlite_fan');
   assert.equal(parsed[1].depth, 1);
   assert.equal(parsed[2].author, 'u/ergo_dev');
   assert.equal(parsed[2].score, 125);
+  assert.equal(parsed[2].timestamp, '3h ago');
 
   const sorted = sortCommentsByTopScore(parsed);
   assert.deepEqual(
     sorted.map((c) => c.score),
     [125, 87, 14],
   );
+
+  const match = findCommentAttribution(
+    'Featherlite service center replaced my gas lift free within two days.',
+    parsed,
+  );
+  assert.equal(match?.author, 'u/featherlite_fan');
+  assert.equal(match?.score, 87);
 });
 
 test('safeHttpUrl, resolveClickableUrl, and buildGoogleSearchUrl block unsafe schemes', () => {
@@ -489,5 +507,43 @@ test('bookmarks and search history storage helpers toggle, dedupe, remove, and c
   searches = addSearchHistoryItem(searches, 'react 19', 'tech', mem);
   assert.equal(clearSearchHistory(mem).length, 0);
 });
+
+test('language prompt rule appears in system and user message, and script ratio detector validates Indic blocks', () => {
+  const sysPrompt = buildSummarySystemPrompt({
+    length: 'Normal',
+    language: 'Kannada',
+    focus: '',
+  });
+  const userMsg = buildSummaryUserMessage('Thread text here.', 'Kannada');
+  const expectedRule = buildLanguagePromptRule('Kannada');
+
+  assert.ok(sysPrompt.includes(expectedRule));
+  assert.ok(userMsg.startsWith(expectedRule));
+  assert.ok(expectedRule.includes('Do not translate key_quotes: copy them exactly as they appear in the thread.'));
+
+  assert.equal(measureTargetScriptRatio(['English text only'], 'English'), 1);
+  assert.ok(measureTargetScriptRatio(['यह थ्रेड अच्छी जानकारी देता है'], 'Hindi') > 0.9);
+  assert.ok(measureTargetScriptRatio(['ಈ ಥ್ರೆಡ್‌ನಲ್ಲಿ ಉತ್ತಮ ಸಲಹೆಗಳಿವೆ'], 'Kannada') > 0.9);
+  assert.ok(measureTargetScriptRatio(['இந்த இழை பயனுள்ள தகவல்களைத் தருகிறது'], 'Tamil') > 0.9);
+  assert.ok(measureTargetScriptRatio(['ఈ థ్రెడ్ చాలా ఉపయోగకరమైన సమాచారం ఇస్తుంది'], 'Telugu') > 0.9);
+  assert.ok(measureTargetScriptRatio(['Mostly English words ₹20,000'], 'Hindi') < 0.4);
+
+  // Localized dictionary covers all 5 languages completely
+  for (const lang of ['English', 'Hindi', 'Kannada', 'Tamil', 'Telugu'] as const) {
+    assert.ok(LANGUAGE_BCP47[lang]);
+    const labels = LOCALIZED_LABELS[lang];
+    assert.ok(labels.bestAnswer.length > 0);
+    assert.ok(labels.agreement.length > 0);
+    assert.ok(labels.disagreements.length > 0);
+    assert.ok(labels.comparison.length > 0);
+    assert.ok(labels.keyQuotes.length > 0);
+    assert.ok(labels.caveats.length > 0);
+    assert.ok(labels.mentionedInThread.length > 0);
+    assert.ok(labels.fetching.length > 0);
+    assert.ok(labels.summarizing.length > 0);
+    assert.ok(labels.threadDoesNotSay.length > 0);
+  }
+});
+
 
 
