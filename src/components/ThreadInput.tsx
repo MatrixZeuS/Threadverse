@@ -1,6 +1,7 @@
 import type { KeyboardEvent } from 'react';
 import {
   AlertCircle,
+  Bookmark,
   Check,
   ChevronDown,
   ChevronUp,
@@ -18,6 +19,7 @@ import type {
 import type { PrefetchResponse, SummarizeStage } from '../utils/apiClient';
 import { MAX_THREAD_CHARS, isSingleHttpUrl } from '../utils/threadParser';
 import { safeHttpUrl } from '../utils/links';
+import { RedditImportPanel } from './RedditImportPanel';
 
 interface ThreadInputProps {
   mode: InputMode;
@@ -33,6 +35,10 @@ interface ThreadInputProps {
   isPrefetchingLink?: boolean;
   error: string | null;
   errorCode: string | null;
+  browserImportTitle?: string | null;
+  removedClutterLines?: number;
+  showRedditImportPanel?: boolean;
+  onToggleRedditImportPanel?: () => void;
   onChangeMode: (next: InputMode) => void;
   onChangeText: (raw: string) => void;
   onChangeLink: (raw: string) => void;
@@ -70,6 +76,10 @@ export function ThreadInput({
   isPrefetchingLink,
   error,
   errorCode,
+  browserImportTitle = null,
+  removedClutterLines = 0,
+  showRedditImportPanel = false,
+  onToggleRedditImportPanel,
   onChangeMode,
   onChangeText,
   onChangeLink,
@@ -267,16 +277,33 @@ export function ThreadInput({
               </span>
             </>
           ) : (
-            onFindThreadsInSearch && (
-              <button
-                type="button"
-                onClick={onFindThreadsInSearch}
-                className="min-h-[38px] px-3 rounded-lg text-[13px] font-medium text-[#4646D8] dark:text-[#9696FF] hover:bg-[#EEF2F5] dark:hover:bg-[#1B222A] inline-flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap"
-              >
-                <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Find threads via Search</span>
-              </button>
-            )
+            <div className="flex flex-wrap items-center gap-1.5">
+              {onToggleRedditImportPanel && (
+                <button
+                  type="button"
+                  aria-expanded={showRedditImportPanel}
+                  onClick={onToggleRedditImportPanel}
+                  className={`min-h-[38px] px-3 rounded-lg text-[13px] font-medium inline-flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap ${
+                    showRedditImportPanel
+                      ? 'bg-[#EEF2F5] dark:bg-[#1B222A] text-[#0F1419] dark:text-white'
+                      : 'text-[#4646D8] dark:text-[#9696FF] hover:bg-[#EEF2F5] dark:hover:bg-[#1B222A]'
+                  }`}
+                >
+                  <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Import from your browser</span>
+                </button>
+              )}
+              {onFindThreadsInSearch && (
+                <button
+                  type="button"
+                  onClick={onFindThreadsInSearch}
+                  className="min-h-[38px] px-3 rounded-lg text-[13px] font-medium text-[#4646D8] dark:text-[#9696FF] hover:bg-[#EEF2F5] dark:hover:bg-[#1B222A] inline-flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap"
+                >
+                  <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Find threads via Search</span>
+                </button>
+              )}
+            </div>
           )}
           {hasActiveSummary && onToggleCollapse && (
             <button
@@ -297,6 +324,14 @@ export function ThreadInput({
           <label htmlFor="thread-textarea" className="sr-only">
             Discussion thread text
           </label>
+          {browserImportTitle && (
+            <p
+              data-testid="browser-import-label"
+              className="mb-2 text-[13px] font-medium text-[#4646D8] dark:text-[#9696FF]"
+            >
+              Imported from your browser: {browserImportTitle}
+            </p>
+          )}
           <textarea
             ref={textareaRef}
             id="thread-textarea"
@@ -321,6 +356,17 @@ export function ThreadInput({
                 Use From link
               </button>
             </div>
+          )}
+
+          {removedClutterLines > 0 && (
+            <p
+              role="status"
+              data-testid="clutter-cleaned-note"
+              className="mt-2 text-[13px] text-[#4B5563] dark:text-[#9BA6B2]"
+            >
+              Removed {removedClutterLines}{' '}
+              {removedClutterLines === 1 ? 'line' : 'lines'} of page clutter.
+            </p>
           )}
 
           {wasTruncated && (
@@ -365,7 +411,7 @@ export function ThreadInput({
             )}
           </div>
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[13px]">
-            {isPrefetchingLink ? (
+            {isPrefetchingLink && !error && !showRedditImportPanel ? (
               <span className="text-[#4B5563] dark:text-[#9BA6B2]">
                 Pre-loading link preview in background…
               </span>
@@ -387,6 +433,14 @@ export function ThreadInput({
               </span>
             )}
           </div>
+          {(errorCode === 'REDDIT_IMPORT_NEEDED' || showRedditImportPanel) && (
+            <div className="mt-3">
+              <RedditImportPanel
+                threadUrl={safeLinkHref}
+                onSwitchToText={onSwitchToTextFromError}
+              />
+            </div>
+          )}
         </div>
       )}
 
@@ -511,7 +565,7 @@ export function ThreadInput({
 
       {/* Error banner */}
       <div aria-live="polite" className="mt-3">
-        {error && (
+        {error && errorCode !== 'REDDIT_IMPORT_NEEDED' && (
           <div
             role="alert"
             className="mb-3 rounded-xl border border-[#E11D48]/35 bg-[#E11D48]/8 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-[14px] text-[#8F152D] dark:text-[#FFD6DE]"
@@ -523,9 +577,9 @@ export function ThreadInput({
               />
               <span>{error}</span>
             </div>
-            {errorCode === 'LINK_FETCH_FAILED' && (
+            {(errorCode === 'LINK_FETCH_FAILED' || errorCode === 'HN_FETCH_FAILED') && (
               <div className="flex items-center gap-2 shrink-0">
-                {safeLinkHref && (
+                {safeLinkHref && errorCode === 'LINK_FETCH_FAILED' && (
                   <a
                     href={safeLinkHref}
                     target="_blank"
@@ -541,7 +595,7 @@ export function ThreadInput({
                   onClick={onSwitchToTextFromError}
                   className="min-h-[34px] px-3 rounded-lg text-[13px] font-semibold bg-[#0F1419] dark:bg-[#EFF3F6] text-white dark:text-[#0B0E11] hover:opacity-90 transition-opacity duration-150 whitespace-nowrap"
                 >
-                  Paste text instead
+                  Switch to Paste text
                 </button>
               </div>
             )}

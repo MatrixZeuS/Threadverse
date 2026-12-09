@@ -6,6 +6,7 @@ import {
   MAX_THREAD_CHARS,
   classifyVideoUrl,
   deriveRedditAudioCandidates,
+  extractImageUrlsFromText,
   extractRedditVideoId,
   extractVideoUrlsFromText,
   normalizeWhitespace,
@@ -13,13 +14,26 @@ import {
 } from '../src/utils/threadParser.ts';
 
 export const MAX_REDIRECTS = 3;
-export const FETCH_TIMEOUT_MS = 6_000;
-export const REDDIT_DIRECT_TIMEOUT_MS = 3_500;
+export const FETCH_TIMEOUT_MS = 10_000;
 export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MB
 export const MIN_EXTRACTED_CHARS = 80;
+export const REDDIT_MIN_TAVILY_CHARS = 800;
+export const TAVILY_EXTRACT_ENDPOINT = 'https://api.tavily.com/extract';
 export const REDDIT_USER_AGENT = 'Threadwise/1.0 (discussion summarizer; +https://threadwise.app)';
-const LINK_CACHE_TTL_MS = 5 * 60 * 1000;
+export const LINK_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 const LINK_CACHE_MAX_ENTRIES = 50;
+
+export const DEFAULT_LINK_ERROR_MESSAGE =
+  "Couldn't read that page. It may block automated access, need a login or load its content with JavaScript. Paste the text instead.";
+export const HN_LINK_ERROR_MESSAGE =
+  "Couldn't load that Hacker News thread. Check the link or paste the text.";
+export const REDDIT_IMPORT_NEEDED_MESSAGE =
+  'Reddit blocks servers from reading its pages.';
+
+export type LinkFetchErrorCode =
+  | 'LINK_FETCH_FAILED'
+  | 'HN_FETCH_FAILED'
+  | 'REDDIT_IMPORT_NEEDED';
 
 export class LinkValidationError extends Error {
   constructor(message: string = "That doesn't look like a valid link.") {
@@ -29,11 +43,15 @@ export class LinkValidationError extends Error {
 }
 
 export class LinkFetchError extends Error {
+  readonly code: LinkFetchErrorCode;
+
   constructor(
-    message: string = "Couldn't read that page. It may block automated access, need a login, or load its content with JavaScript. Paste the text instead.",
+    message: string = DEFAULT_LINK_ERROR_MESSAGE,
+    code: LinkFetchErrorCode = 'LINK_FETCH_FAILED',
   ) {
     super(message);
     this.name = 'LinkFetchError';
+    this.code = code;
   }
 }
 
@@ -249,13 +267,21 @@ export function isRedditHostname(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   return (
     lower === 'reddit.com' ||
-    lower === 'www.reddit.com' ||
-    lower === 'old.reddit.com' ||
-    lower === 'new.reddit.com' ||
-    lower === 'np.reddit.com' ||
-    lower === 'sh.reddit.com' ||
-    lower === 'redd.it'
+    lower === 'redd.it' ||
+    lower.endsWith('.reddit.com')
   );
+}
+
+export function isHackerNewsHostname(hostname: string): boolean {
+  return hostname.toLowerCase() === 'news.ycombinator.com';
+}
+
+export function extractHackerNewsItemId(url: URL): string | null {
+  if (!isHackerNewsHostname(url.hostname)) {
+    return null;
+  }
+  const rawId = (url.searchParams.get('id') || '').trim();
+  return /^\d{1,12}$/.test(rawId) ? rawId : null;
 }
 
 export function extractRedditPostId(url: URL): string | null {
@@ -271,22 +297,82 @@ export function extractRedditPostId(url: URL): string | null {
   return match ? match[1] : null;
 }
 
-export function buildRedditJsonUrl(url: URL): string {
-  if (url.hostname.toLowerCase() === 'redd.it') {
-    const postId = extractRedditPostId(url);
-    if (postId) {
-      return `https://www.reddit.com/comments/${postId}.json?limit=300`;
+interface HackerNewsAlgoliaItem {
+  id?: number;
+  title?: string | null;
+  url?: string | null;
+  author?: string | null;
+  points?: number | null;
+  text?: string | null;
+  type?: string | null;
+  children?: HackerNewsAlgoliaItem[] | null;
+}
+
+function cleanHackerNewsHtml(rawHtml: string | null | undefined): string {
+  if (!rawHtml || typeof rawHtml !== 'string') return '';
+  const withBreaks = rawHtml
+    .replace(/<p\b[^>]*>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n');
+  const $ = cheerio.load(withBreaks);
+  const decoded = $.root().text();
+  return decoded
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{2,}/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+export function flattenHackerNewsItem(item: HackerNewsAlgoliaItem): string {
+  const lines: string[] = [];
+  const title = typeof item.title === 'string' ? normalizeWhitespace(item.title) : '';
+  const postAuthor =
+    typeof item.author === 'string' && item.author.trim() ? item.author.trim() : null;
+  const postPoints = typeof item.points === 'number' ? item.points : null;
+
+  if (title) {
+    lines.push(title);
+  }
+  const metaParts: string[] = [];
+  if (postAuthor) metaParts.push(`by ${postAuthor}`);
+  if (postPoints !== null) metaParts.push(`${postPoints} pts`);
+  if (metaParts.length > 0) {
+    lines.push(metaParts.join(' · '));
+  }
+
+  const body = cleanHackerNewsHtml(item.text);
+  if (body) {
+    lines.push('');
+    lines.push(body);
+  }
+
+  const walkChildren = (children: HackerNewsAlgoliaItem[] | null | undefined, depth: number) => {
+    if (!Array.isArray(children) || children.length === 0) return;
+    for (const child of children) {
+      if (!child || typeof child !== 'object') continue;
+      const commentBody = cleanHackerNewsHtml(child.text);
+      if (commentBody && commentBody !== '[deleted]' && commentBody !== '[dead]') {
+        const author =
+          typeof child.author === 'string' && child.author.trim()
+            ? child.author.trim()
+            : 'user';
+        const indent = '  '.repeat(Math.min(depth, 4));
+        const ptsPrefix = typeof child.points === 'number' ? `(${child.points} pts) ` : '';
+        const collapsedComment = commentBody.replace(/\n+/g, ' ');
+        lines.push(`${indent}- ${ptsPrefix}${author}: ${collapsedComment}`);
+      }
+      if (Array.isArray(child.children) && child.children.length > 0) {
+        walkChildren(child.children, depth + 1);
+      }
     }
+  };
+
+  if (Array.isArray(item.children) && item.children.length > 0) {
+    lines.push('');
+    walkChildren(item.children, 0);
   }
-  const copy = new URL(url.toString());
-  let path = copy.pathname.replace(/\/+$/, '');
-  if (!path.endsWith('.json')) {
-    path = `${path || ''}.json`;
-  }
-  copy.pathname = path;
-  copy.search = '?limit=300';
-  copy.hash = '';
-  return copy.toString();
+
+  return truncateThreadInput(lines.join('\n').trim()).text.slice(0, MAX_THREAD_CHARS);
 }
 
 interface RedditMediaMetadataItem {
@@ -1313,183 +1399,139 @@ function setCachedLinkResult(key: string, value: FetchThreadResult): void {
   });
 }
 
-let cachedRedditOAuthToken: { token: string; expiresAt: number } | null = null;
+export function clearLinkCacheForTests(): void {
+  linkResultCache.clear();
+  inFlightLinkFetches.clear();
+}
 
-async function getRedditOAuthToken(
-  fetchFn: typeof fetch,
-  clientId: string,
-  clientSecret: string,
-): Promise<string | null> {
-  if (cachedRedditOAuthToken && Date.now() < cachedRedditOAuthToken.expiresAt) {
-    return cachedRedditOAuthToken.token;
+export function looksLikeRedditPostWithComments(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < REDDIT_MIN_TAVILY_CHARS) {
+    return false;
   }
 
-  const credentials = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+  const lower = trimmed.toLowerCase();
+  const blockSignals = [
+    'whoa there, pardner',
+    "you've been blocked",
+    'your request has been blocked',
+    'please wait a moment',
+    'enable javascript and cookies',
+    'prove you are human',
+    'log in or sign up',
+  ];
+  if (blockSignals.some((sig) => lower.includes(sig)) && trimmed.length < 1800) {
+    return false;
+  }
+
+  const nonEmptyLines = trimmed.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (nonEmptyLines.length < 5) {
+    return false;
+  }
+
+  const hasAuthorOrThreadSignal =
+    /(?:^|\s)u\/[a-z0-9_-]+/i.test(trimmed) ||
+    /\b(?:\d+\s*(?:pts?|points?|upvotes?|comments?|replies)|ago)\b/i.test(trimmed) ||
+    /(?:^|\n)\s*[-•*]\s+/.test(trimmed);
+
+  return hasAuthorOrThreadSignal;
+}
+
+export async function fetchViaTavilyExtract(
+  targetUrl: string,
+  tavilyApiKey: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<string | null> {
+  const apiKey = tavilyApiKey.trim();
+  if (!apiKey) return null;
+
   try {
-    const res = await fetchFn('https://www.reddit.com/api/v1/access_token', {
+    const res = await fetchFn(TAVILY_EXTRACT_ENDPOINT, {
       method: 'POST',
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       headers: {
-        Authorization: `Basic ${credentials}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': REDDIT_USER_AGENT,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${apiKey}`,
       },
-      body: 'grant_type=client_credentials',
+      body: JSON.stringify({
+        urls: [targetUrl],
+        extract_depth: 'basic',
+      }),
     });
     if (!res.ok) return null;
-    const data = (await res.json()) as { access_token?: string; expires_in?: number };
-    if (!data?.access_token) return null;
-    const expiresInSec = typeof data.expires_in === 'number' ? data.expires_in : 3600;
-    cachedRedditOAuthToken = {
-      token: data.access_token,
-      expiresAt: Date.now() + Math.max(60, expiresInSec - 60) * 1000,
+    const raw = await readResponseWithLimit(res, MAX_RESPONSE_BYTES);
+    const data = JSON.parse(raw) as {
+      results?: Array<{
+        url?: string;
+        raw_content?: string | null;
+        content?: string | null;
+      }>;
     };
-    return data.access_token;
+    const first = data?.results?.[0];
+    const extractedRaw =
+      typeof first?.raw_content === 'string' && first.raw_content.trim()
+        ? first.raw_content
+        : typeof first?.content === 'string'
+          ? first.content
+          : '';
+    const cleaned = extractedRaw
+      .replace(/\r\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    return cleaned || null;
   } catch {
     return null;
   }
 }
 
-async function fetchRedditViaOAuth(
-  url: URL,
-  fetchFn: typeof fetch,
-  clientId: string,
-  clientSecret: string,
-): Promise<{ text: string; images: ThreadImage[]; videos: ThreadVideo[] }> {
-  const token = await getRedditOAuthToken(fetchFn, clientId, clientSecret);
-  if (!token) return { text: '', images: [], videos: [] };
-
-  const postId = extractRedditPostId(url);
-  let pathname = url.pathname.replace(/\/+$/, '');
-  if (url.hostname.toLowerCase() === 'redd.it' && postId) {
-    pathname = `/comments/${postId}`;
+export async function fetchHackerNewsThread(
+  itemId: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<FetchThreadResult> {
+  if (!/^\d{1,12}$/.test(itemId)) {
+    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
   }
-  if (!pathname.endsWith('.json')) {
-    pathname = `${pathname || ''}.json`;
-  }
-  const oauthUrl = `https://oauth.reddit.com${pathname}?limit=300&raw_json=1`;
 
+  const endpoint = `https://hn.algolia.com/api/v1/items/${encodeURIComponent(itemId)}`;
+  let response: Response;
   try {
-    const res = await fetchFn(oauthUrl, {
+    response = await fetchFn(endpoint, {
       method: 'GET',
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       headers: {
-        Authorization: `Bearer ${token}`,
-        'User-Agent': REDDIT_USER_AGENT,
         Accept: 'application/json',
+        'User-Agent': REDDIT_USER_AGENT,
       },
     });
-    if (!res.ok) return { text: '', images: [], videos: [] };
-    const text = await readResponseWithLimit(res, MAX_RESPONSE_BYTES);
-    const parsed = JSON.parse(text);
-    const videos = await resolveRedditVideoAudioUrls(
-      extractRedditVideos(parsed),
-      fetchFn,
-      parsed,
-    );
-    return {
-      text: extractRedditThreadText(parsed),
-      images: extractRedditImages(parsed),
-      videos,
-    };
   } catch {
-    return { text: '', images: [], videos: [] };
-  }
-}
-
-export async function fetchRedditViaArchive(
-  postId: string,
-  fetchFn: typeof fetch = fetch,
-): Promise<{ text: string; images: ThreadImage[]; videos: ThreadVideo[] }> {
-  if (!/^[a-z0-9]{4,12}$/i.test(postId)) {
-    return { text: '', images: [], videos: [] };
+    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
   }
 
-  const encodedId = encodeURIComponent(postId);
-  const postUrl = `https://arctic-shift.photon-reddit.com/api/posts/ids?ids=${encodedId}`;
-  const treeUrl = `https://arctic-shift.photon-reddit.com/api/comments/tree?link_id=${encodedId}&limit=150`;
+  if (!response.ok) {
+    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
+  }
 
+  let parsed: HackerNewsAlgoliaItem;
   try {
-    const [postRes, treeRes] = await Promise.all([
-      fetchFn(postUrl, {
-        method: 'GET',
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        headers: {
-          'User-Agent': REDDIT_USER_AGENT,
-          Accept: 'application/json',
-        },
-      }),
-      fetchFn(treeUrl, {
-        method: 'GET',
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        headers: {
-          'User-Agent': REDDIT_USER_AGENT,
-          Accept: 'application/json',
-        },
-      }),
-    ]);
-
-    if (!postRes.ok) {
-      return { text: '', images: [], videos: [] };
-    }
-
-    const postText = await readResponseWithLimit(postRes, MAX_RESPONSE_BYTES);
-    const postJson = JSON.parse(postText) as { data?: RedditPostData[] };
-    const postData = postJson?.data?.[0];
-    if (!postData) {
-      return { text: '', images: [], videos: [] };
-    }
-
-    let commentNodes: RedditThing[] = [];
-    if (treeRes.ok) {
-      const treeText = await readResponseWithLimit(treeRes, MAX_RESPONSE_BYTES);
-      const treeJson = JSON.parse(treeText) as { data?: RedditThing[] };
-      if (Array.isArray(treeJson?.data)) {
-        commentNodes = treeJson.data;
-      }
-    }
-
-    const syntheticListing = [
-      {
-        kind: 'Listing',
-        data: {
-          children: [
-            {
-              kind: 't3',
-              data: postData,
-            },
-          ],
-        },
-      },
-      {
-        kind: 'Listing',
-        data: {
-          children: commentNodes,
-        },
-      },
-    ];
-
-    const extracted = extractRedditThreadText(syntheticListing);
-    if (!extracted) return { text: '', images: [], videos: [] };
-
-    const images = extractRedditImagesFromPostData(postData);
-    const videos = await resolveRedditVideoAudioUrls(
-      extractRedditVideos(syntheticListing),
-      fetchFn,
-      syntheticListing,
-    );
-
-    if (commentNodes.length === 0) {
-      return {
-        text: `${extracted}\n\n[Note: Comments for this very recent Reddit post are not yet indexed in the public archive, so only the post text is included.]`,
-        images,
-        videos,
-      };
-    }
-    return { text: extracted, images, videos };
+    const rawBody = await readResponseWithLimit(response, MAX_RESPONSE_BYTES);
+    parsed = JSON.parse(rawBody) as HackerNewsAlgoliaItem;
   } catch {
-    return { text: '', images: [], videos: [] };
+    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
   }
+
+  const sourceText = flattenHackerNewsItem(parsed);
+  if (!sourceText || sourceText.length < 20) {
+    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
+  }
+
+  return {
+    sourceText,
+    sourceLabel: 'news.ycombinator.com',
+    charCount: sourceText.length,
+    images: extractImageUrlsFromText(sourceText),
+    videos: await resolveRedditVideoAudioUrls(extractVideoUrlsFromText(sourceText), fetchFn),
+  };
 }
 
 export async function fetchAndExtractThreadFromUrl(
@@ -1497,15 +1539,19 @@ export async function fetchAndExtractThreadFromUrl(
   deps?: {
     fetchFn?: typeof fetch;
     dnsLookup?: DnsLookupFn;
-    redditCredentials?: { clientId: string; clientSecret: string } | null;
+    tavilyApiKey?: string | null;
     skipCache?: boolean;
   },
 ): Promise<FetchThreadResult> {
   const fetchFn = deps?.fetchFn ?? fetch;
   const dnsLookup = deps?.dnsLookup ?? defaultDnsLookup;
   const useCache = !(deps?.skipCache ?? Boolean(deps?.fetchFn));
+  const tavilyApiKey =
+    deps?.tavilyApiKey !== undefined
+      ? (deps.tavilyApiKey || '').trim()
+      : (process.env.TAVILY_API_KEY || '').trim();
 
-  let currentUrl = await validateSafeHttpUrl(rawUrl, dnsLookup);
+  const currentUrl = await validateSafeHttpUrl(rawUrl, dnsLookup);
   const cacheKey = currentUrl.toString();
 
   if (useCache) {
@@ -1516,68 +1562,57 @@ export async function fetchAndExtractThreadFromUrl(
   }
 
   const runFetch = async (): Promise<FetchThreadResult> => {
-    const initialIsReddit = isRedditHostname(currentUrl.hostname);
-
-    const clientId =
-      deps?.redditCredentials !== undefined
-        ? deps.redditCredentials?.clientId || ''
-        : (process.env.REDDIT_CLIENT_ID || '').trim();
-    const clientSecret =
-      deps?.redditCredentials !== undefined
-        ? deps.redditCredentials?.clientSecret || ''
-        : (process.env.REDDIT_CLIENT_SECRET || '').trim();
-
-    if (initialIsReddit && clientId && clientSecret) {
-      const oauthRes = await fetchRedditViaOAuth(
-        currentUrl,
-        fetchFn,
-        clientId,
-        clientSecret,
-      );
-      if (
-        oauthRes.text.length >= MIN_EXTRACTED_CHARS ||
-        (oauthRes.text.length > 0 && oauthRes.videos.length > 0)
-      ) {
-        const { text } = truncateThreadInput(oauthRes.text);
-        const clamped = text.slice(0, MAX_THREAD_CHARS);
-        return {
-          sourceText: clamped,
-          sourceLabel: currentUrl.hostname.replace(/^www\./i, ''),
-          charCount: clamped.length,
-          images: oauthRes.images,
-          videos: oauthRes.videos,
-        };
+    // 1. Reddit: never call Reddit's .json, RSS, or OAuth. Try Tavily Extract once as best effort.
+    if (isRedditHostname(currentUrl.hostname)) {
+      if (tavilyApiKey) {
+        const tavilyText = await fetchViaTavilyExtract(
+          currentUrl.toString(),
+          tavilyApiKey,
+          fetchFn,
+        );
+        if (tavilyText && looksLikeRedditPostWithComments(tavilyText)) {
+          const { text } = truncateThreadInput(tavilyText);
+          const clamped = text.slice(0, MAX_THREAD_CHARS);
+          const videos = await resolveRedditVideoAudioUrls(
+            extractVideoUrlsFromText(clamped),
+            fetchFn,
+          );
+          return {
+            sourceText: clamped,
+            sourceLabel: currentUrl.hostname.replace(/^www\./i, ''),
+            charCount: clamped.length,
+            images: extractImageUrlsFromText(clamped),
+            videos,
+          };
+        }
       }
+      throw new LinkFetchError(REDDIT_IMPORT_NEEDED_MESSAGE, 'REDDIT_IMPORT_NEEDED');
     }
 
-    const postIdHint = initialIsReddit ? extractRedditPostId(currentUrl) : null;
-    const archivePromise = postIdHint
-      ? fetchRedditViaArchive(postIdHint, fetchFn)
-      : null;
+    // 2. Hacker News: fetch public Algolia item JSON and flatten comments with depth & author.
+    if (isHackerNewsHostname(currentUrl.hostname)) {
+      const itemId = extractHackerNewsItemId(currentUrl);
+      if (!itemId) {
+        throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
+      }
+      return fetchHackerNewsThread(itemId, fetchFn);
+    }
 
-    let targetUrlStr = initialIsReddit
-      ? buildRedditJsonUrl(currentUrl)
-      : currentUrl.toString();
-
+    // 3. Any other URL: direct SSRF-safe fetch + HTML extraction, retrying once with Tavily Extract.
+    let targetUrlStr = currentUrl.toString();
     let response: Response | null = null;
     let finalUrl = currentUrl;
     let directFetchFailed = false;
 
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-      const isReddit = isRedditHostname(finalUrl.hostname);
-      const timeoutMs = isReddit ? REDDIT_DIRECT_TIMEOUT_MS : FETCH_TIMEOUT_MS;
       try {
         response = await fetchFn(targetUrlStr, {
           method: 'GET',
           redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
           headers: {
-            'User-Agent': isReddit
-              ? REDDIT_USER_AGENT
-              : 'Mozilla/5.0 (compatible; Threadwise/1.0)',
-            Accept: isReddit
-              ? 'application/json,text/plain;q=0.9'
-              : 'text/html,application/xhtml+xml,text/plain;q=0.9',
+            'User-Agent': 'Mozilla/5.0 (compatible; Threadwise/1.0)',
+            Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9',
           },
         });
       } catch {
@@ -1608,65 +1643,57 @@ export async function fetchAndExtractThreadFromUrl(
           throw new LinkValidationError();
         }
         finalUrl = await validateSafeHttpUrl(nextUrlObj.toString(), dnsLookup);
-        targetUrlStr = isRedditHostname(finalUrl.hostname)
-          ? buildRedditJsonUrl(finalUrl)
-          : finalUrl.toString();
+        if (isRedditHostname(finalUrl.hostname)) {
+          throw new LinkFetchError(REDDIT_IMPORT_NEEDED_MESSAGE, 'REDDIT_IMPORT_NEEDED');
+        }
+        if (isHackerNewsHostname(finalUrl.hostname)) {
+          const redirectedHnId = extractHackerNewsItemId(finalUrl);
+          if (!redirectedHnId) {
+            throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
+          }
+          return fetchHackerNewsThread(redirectedHnId, fetchFn);
+        }
+        targetUrlStr = finalUrl.toString();
         continue;
       }
 
       break;
     }
 
-    const isFinalReddit = isRedditHostname(finalUrl.hostname);
     let extracted = '';
     let images: ThreadImage[] = [];
     let videos: ThreadVideo[] = [];
 
     if (!directFetchFailed && response && response.ok) {
       const bodyText = await readResponseWithLimit(response, MAX_RESPONSE_BYTES);
-      if (isFinalReddit) {
-        try {
-          const parsedJson = JSON.parse(bodyText);
-          extracted = extractRedditThreadText(parsedJson);
-          images = extractRedditImages(parsedJson);
-          videos = await resolveRedditVideoAudioUrls(
-            extractRedditVideos(parsedJson),
-            fetchFn,
-            parsedJson,
-          );
-        } catch {
-          extracted = '';
-          images = [];
-          videos = [];
-        }
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/plain')) {
+        extracted = normalizeWhitespace(bodyText);
+        images = extractImageUrlsFromText(bodyText);
+        videos = extractVideoUrlsFromText(bodyText);
       } else {
-        const contentType = (response.headers.get('content-type') || '').toLowerCase();
-        if (contentType.includes('text/plain')) {
-          extracted = normalizeWhitespace(bodyText);
-          videos = extractVideoUrlsFromText(bodyText);
-        } else {
-          extracted = extractHtmlText(bodyText);
-          images = extractHtmlImages(bodyText, finalUrl.toString());
-          videos = extractHtmlVideos(bodyText, finalUrl.toString());
-        }
+        extracted = extractHtmlText(bodyText);
+        images = extractHtmlImages(bodyText, finalUrl.toString());
+        videos = extractHtmlVideos(bodyText, finalUrl.toString());
       }
     }
 
-    if (extracted.length < MIN_EXTRACTED_CHARS && isFinalReddit) {
-      const postId = extractRedditPostId(finalUrl) ?? postIdHint;
-      if (postId) {
-        const archiveRes =
-          archivePromise && postId === postIdHint
-            ? await archivePromise
-            : await fetchRedditViaArchive(postId, fetchFn);
-        if (archiveRes.text.length > extracted.length) {
-          extracted = archiveRes.text;
+    if (extracted.length < MIN_EXTRACTED_CHARS && tavilyApiKey) {
+      const tavilyText = await fetchViaTavilyExtract(
+        finalUrl.toString(),
+        tavilyApiKey,
+        fetchFn,
+      );
+      if (tavilyText && tavilyText.length > extracted.length) {
+        extracted = tavilyText;
+        if (images.length === 0) {
+          images = extractImageUrlsFromText(tavilyText);
         }
-        if (images.length === 0 && archiveRes.images.length > 0) {
-          images = archiveRes.images;
-        }
-        if (videos.length === 0 && archiveRes.videos.length > 0) {
-          videos = archiveRes.videos;
+        if (videos.length === 0) {
+          videos = await resolveRedditVideoAudioUrls(
+            extractVideoUrlsFromText(tavilyText),
+            fetchFn,
+          );
         }
       }
     }
@@ -1675,7 +1702,7 @@ export async function fetchAndExtractThreadFromUrl(
       extracted.length >= MIN_EXTRACTED_CHARS ||
       (extracted.length > 0 && videos.length > 0);
     if (!hasEnoughContent) {
-      throw new LinkFetchError();
+      throw new LinkFetchError(DEFAULT_LINK_ERROR_MESSAGE, 'LINK_FETCH_FAILED');
     }
 
     const { text } = truncateThreadInput(extracted);

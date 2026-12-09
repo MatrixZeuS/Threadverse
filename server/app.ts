@@ -320,6 +320,12 @@ export function createApp() {
         return;
       }
 
+      const decision = limiter.checkPrefetch(getClientIp(req));
+      if (!decision.allowed) {
+        res.status(429).json({ error: decision.message });
+        return;
+      }
+
       const fetched = await fetchAndExtractThreadFromUrl(rawUrl);
       res.json({
         source_label: fetched.sourceLabel,
@@ -334,7 +340,7 @@ export function createApp() {
         return;
       }
       if (err instanceof LinkFetchError) {
-        res.status(422).json({ error: err.message, code: 'LINK_FETCH_FAILED' });
+        res.status(422).json({ error: err.message, code: err.code });
         return;
       }
       res.status(500).json({ error: 'Unable to preview link right now.' });
@@ -488,7 +494,7 @@ export function createApp() {
         return;
       }
       if (err instanceof LinkFetchError) {
-        sendErr(422, err.message, 'LINK_FETCH_FAILED');
+        sendErr(422, err.message, err.code);
         return;
       }
       if (err instanceof AiServiceError) {

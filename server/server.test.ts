@@ -2,25 +2,34 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
-  buildRedditJsonUrl,
+  clearLinkCacheForTests,
+  DEFAULT_LINK_ERROR_MESSAGE,
   extractAudioUrlFromDashMpd,
+  extractHackerNewsItemId,
   extractHtmlImages,
   extractHtmlText,
   extractHtmlVideos,
   extractRedditImages,
   extractRedditImagesFromPostData,
   extractRedditPostId,
-  extractRedditThreadText,
   extractRedditVideos,
   extractRedditVideosFromPostData,
   fetchAndExtractThreadFromUrl,
+  flattenHackerNewsItem,
+  HN_LINK_ERROR_MESSAGE,
   isBlockedIp,
   LinkFetchError,
   LinkValidationError,
+  looksLikeRedditPostWithComments,
+  REDDIT_IMPORT_NEEDED_MESSAGE,
   resolveRedditVideoAudioUrls,
   validateSafeHttpUrl,
 } from '../server/linkFetcher.ts';
-import { RateLimiter, SEARCHES_PER_HOUR } from '../server/rateLimiter.ts';
+import {
+  LINK_PREFETCHES_PER_HOUR,
+  RateLimiter,
+  SEARCHES_PER_HOUR,
+} from '../server/rateLimiter.ts';
 import {
   AiServiceError,
   askFollowUpServer,
@@ -125,122 +134,96 @@ test('fetchAndExtractThreadFromUrl blocks redirects to private IPs and caps redi
   assert.equal(hops, 4);
 });
 
-test('Reddit JSON URL builder and comment flattening format post and nested comments up to 3 levels', async () => {
-  const url = buildRedditJsonUrl(new URL('https://www.reddit.com/r/india/comments/abc123/chair_thread/'));
-  assert.equal(url, 'https://www.reddit.com/r/india/comments/abc123/chair_thread.json?limit=300');
+test('Hacker News URL routing fetches Algolia item JSON, flattens nested comments with depth & author, and reports HN error clearly', async () => {
+  assert.equal(
+    extractHackerNewsItemId(new URL('https://news.ycombinator.com/item?id=42098765')),
+    '42098765',
+  );
+  assert.equal(extractHackerNewsItemId(new URL('https://news.ycombinator.com/news')), null);
 
-  const redditPayload = [
-    {
-      data: {
+  const flattened = flattenHackerNewsItem({
+    id: 42098765,
+    title: 'Show HN: Ergonomic chair buying notes',
+    author: 'pg_fan',
+    points: 184,
+    text: '<p>Comparing mesh chairs under $300.<br>Any long-term durability data?</p>',
+    children: [
+      {
+        id: 101,
+        author: 'alice_hn',
+        points: 42,
+        text: '<p>Try refurbished Steelcase Leap v2.</p>',
         children: [
           {
-            data: {
-              title: 'Best chair under 20k',
-              selftext: 'Looking for mesh chair recommendations.',
-            },
+            id: 102,
+            author: 'bob_hn',
+            points: 15,
+            text: '<p>Seconding &amp; adding Herman Miller Mirra.</p>',
+            children: [],
           },
         ],
       },
-    },
-    {
-      data: {
+      {
+        id: 103,
+        author: 'deleted_user',
+        text: '[deleted]',
+        children: [],
+      },
+    ],
+  });
+
+  assert.match(flattened, /Show HN: Ergonomic chair buying notes/);
+  assert.match(flattened, /by pg_fan · 184 pts/);
+  assert.match(flattened, /^- \(42 pts\) alice_hn: Try refurbished Steelcase Leap v2\./m);
+  assert.match(flattened, /^  - \(15 pts\) bob_hn: Seconding & adding Herman Miller Mirra\./m);
+  assert.equal(flattened.includes('[deleted]'), false);
+
+  const requestedUrls: string[] = [];
+  const mockHnFetch: typeof fetch = async (input) => {
+    requestedUrls.push(String(input));
+    return new Response(
+      JSON.stringify({
+        id: 42098765,
+        title: 'Ask HN: Best monitor arm?',
+        author: 'desk_maker',
+        points: 91,
+        text: 'Need a sturdy arm for a 34-inch ultrawide.',
         children: [
           {
-            kind: 't1',
-            data: {
-              score: 42,
-              body: 'Try Featherlite Liberate.',
-              replies: {
-                data: {
-                  children: [
-                    {
-                      kind: 't1',
-                      data: {
-                        score: 12,
-                        body: 'Seconding this.',
-                        replies: {
-                          data: {
-                            children: [
-                              {
-                                kind: 't1',
-                                data: {
-                                  score: 5,
-                                  body: 'Third level.',
-                                  replies: {
-                                    data: {
-                                      children: [
-                                        {
-                                          kind: 't1',
-                                          data: {
-                                            score: 2,
-                                            body: 'Fourth level still indented max 3.',
-                                          },
-                                        },
-                                      ],
-                                    },
-                                  },
-                                },
-                              },
-                            ],
-                          },
-                        },
-                      },
-                    },
-                  ],
-                },
-              },
-            },
+            id: 201,
+            author: 'ergo_dev',
+            points: 33,
+            text: 'Ergotron LX handles heavy curved displays reliably.',
+            children: [],
           },
         ],
-      },
-    },
-  ];
-
-  const flattened = extractRedditThreadText(redditPayload);
-  assert.match(flattened, /Best chair under 20k/);
-  assert.match(flattened, /^- \(42 pts\) Try Featherlite Liberate\./m);
-  assert.match(flattened, /^  - \(12 pts\) Seconding this\./m);
-  assert.match(flattened, /^    - \(5 pts\) Third level\./m);
-  assert.match(flattened, /^      - \(2 pts\) Fourth level still indented max 3\./m);
-
-  const authoredFlattened = extractRedditThreadText([
-    redditPayload[0],
-    {
-      data: {
-        children: [
-          {
-            kind: 't1',
-            data: {
-              author: 'ergo_fan',
-              score: 99,
-              body: 'Solid lumbar support.',
-            },
-          },
-        ],
-      },
-    },
-  ]);
-  assert.match(authoredFlattened, /^- \(99 pts\) u\/ergo_fan: Solid lumbar support\./m);
-
-  let seenUserAgent = '';
-  const mockRedditFetch: typeof fetch = async (_u, init) => {
-    seenUserAgent = String((init?.headers as Record<string, string>)?.['User-Agent'] ?? '');
-    return new Response(JSON.stringify(redditPayload), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
   };
 
   const extracted = await fetchAndExtractThreadFromUrl(
-    'https://old.reddit.com/r/india/comments/abc123/chair_thread/',
-    { fetchFn: mockRedditFetch, dnsLookup: PUBLIC_DNS, redditCredentials: null },
+    'https://news.ycombinator.com/item?id=42098765',
+    { fetchFn: mockHnFetch, dnsLookup: PUBLIC_DNS },
   );
-  assert.match(seenUserAgent, /Threadwise/i);
-  assert.equal(extracted.sourceLabel, 'old.reddit.com');
-  assert.match(extracted.sourceText, /Try Featherlite Liberate/);
+  assert.deepEqual(requestedUrls, ['https://hn.algolia.com/api/v1/items/42098765']);
+  assert.equal(extracted.sourceLabel, 'news.ycombinator.com');
+  assert.match(extracted.sourceText, /Ergotron LX handles heavy curved displays/);
+
+  await assert.rejects(
+    () =>
+      fetchAndExtractThreadFromUrl('https://news.ycombinator.com/item?id=99999999', {
+        fetchFn: async () => new Response('Not found', { status: 404 }),
+        dnsLookup: PUBLIC_DNS,
+      }),
+    (err: unknown) =>
+      err instanceof LinkFetchError &&
+      err.code === 'HN_FETCH_FAILED' &&
+      err.message === HN_LINK_ERROR_MESSAGE,
+  );
 });
 
-test('extractRedditPostId parses standard and redd.it short URLs and archive fallback handles 403 blocks', async () => {
+test('Reddit links never hit Reddit .json/RSS/OAuth, try Tavily Extract once as best effort, and otherwise signal REDDIT_IMPORT_NEEDED', async () => {
   assert.equal(
     extractRedditPostId(
       new URL('https://www.reddit.com/r/LaptopDealsIndia/comments/1yftdhn/pulled_the_trigger/'),
@@ -249,59 +232,153 @@ test('extractRedditPostId parses standard and redd.it short URLs and archive fal
   );
   assert.equal(extractRedditPostId(new URL('https://redd.it/1yftdhn')), '1yftdhn');
 
-  const blockedWithArchiveFetch: typeof fetch = async (input) => {
+  const calledUrlsNoKey: string[] = [];
+  await assert.rejects(
+    () =>
+      fetchAndExtractThreadFromUrl(
+        'https://www.reddit.com/r/LaptopDealsIndia/comments/1yftdhn/pulled_the_trigger/',
+        {
+          fetchFn: async (input) => {
+            calledUrlsNoKey.push(String(input));
+            return new Response('', { status: 200 });
+          },
+          dnsLookup: PUBLIC_DNS,
+          tavilyApiKey: '',
+        },
+      ),
+    (err: unknown) =>
+      err instanceof LinkFetchError &&
+      err.code === 'REDDIT_IMPORT_NEEDED' &&
+      err.message === REDDIT_IMPORT_NEEDED_MESSAGE,
+  );
+  assert.deepEqual(calledUrlsNoKey, []);
+
+  // Thin Tavily Extract (< 800 chars or block banner) triggers REDDIT_IMPORT_NEEDED and only calls Tavily once
+  const thinTavilyCalls: string[] = [];
+  await assert.rejects(
+    () =>
+      fetchAndExtractThreadFromUrl(
+        'https://old.reddit.com/r/BuyItForLife/comments/abc123/chair_thread/',
+        {
+          fetchFn: async (input) => {
+            thinTavilyCalls.push(String(input));
+            return new Response(
+              JSON.stringify({
+                results: [
+                  {
+                    raw_content: 'Whoa there, pardner! Please wait a moment and log in or sign up.',
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+          dnsLookup: PUBLIC_DNS,
+          tavilyApiKey: 'tvly-test',
+        },
+      ),
+    (err: unknown) =>
+      err instanceof LinkFetchError && err.code === 'REDDIT_IMPORT_NEEDED',
+  );
+  assert.deepEqual(thinTavilyCalls, ['https://api.tavily.com/extract']);
+
+  // Rich Tavily Extract >= 800 chars looking like a post with comments succeeds
+  const richRedditThread = [
+    'Best ergonomic chair under $250 for tall people?',
+    'u/tall_coder · r/BuyItForLife · 64 comments',
+    '- (88 pts) u/mesh_fan: Look for a used Steelcase Amia locally around $180 to $220. The seat pan adjusts cleanly for longer legs.',
+    '- (41 pts) u/lumbar_pro: I switched from an IKEA Markus to a used Steelcase Leap v2 and my lower back pain vanished within two weeks.',
+    '- (27 pts) u/budget_buyer: If you want brand new under $200, the Clatina Mellet has surprisingly solid tilt tension and armrests that do not wobble.',
+    '- (19 pts) u/office_finder: Check university surplus auctions or corporate liquidation warehouses near major cities before paying retail prices.',
+    '- (14 pts) u/tall_coder: Thanks everyone! Found an Amia in great condition on marketplace for $195 and picking it up tomorrow morning.',
+    '- (11 pts) u/mesh_fan: Make sure the gas cylinder holds height steadily when you sit down before handing over cash.',
+  ].join('\n');
+  assert.equal(looksLikeRedditPostWithComments(richRedditThread), true);
+
+  const richRes = await fetchAndExtractThreadFromUrl(
+    'https://www.reddit.com/r/BuyItForLife/comments/abc123/chair_thread/',
+    {
+      fetchFn: async (input) => {
+        assert.equal(String(input), 'https://api.tavily.com/extract');
+        return new Response(
+          JSON.stringify({ results: [{ raw_content: richRedditThread }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+      dnsLookup: PUBLIC_DNS,
+      tavilyApiKey: 'tvly-test',
+    },
+  );
+  assert.equal(richRes.sourceLabel, 'reddit.com');
+  assert.match(richRes.sourceText, /Steelcase Amia/);
+});
+
+test('Generic URL retries once with Tavily Extract when direct fetch fails or is thin, and caches successful link imports for 1 hour', async () => {
+  clearLinkCacheForTests();
+  const seenUrls: string[] = [];
+
+  const fallbackFetch: typeof fetch = async (input) => {
     const url = String(input);
-    if (url.includes('www.reddit.com')) {
-      return new Response('<html><title>Blocked</title></html>', {
-        status: 403,
+    seenUrls.push(url);
+    if (url === 'https://forum.example.com/t/123') {
+      return new Response('<html><body><div id="root"></div></body></html>', {
+        status: 200,
         headers: { 'content-type': 'text/html' },
       });
     }
-    if (url.includes('/api/posts/ids')) {
+    if (url === 'https://api.tavily.com/extract') {
       return new Response(
         JSON.stringify({
-          data: [
+          results: [
             {
-              title: 'Laptop deal check',
-              selftext: 'Is this laptop exchange deal worth taking at 1.5L with credit card discount?',
+              raw_content:
+                'Detailed forum thread recovered from JS-rendered page discussing brushless motors, thermal throttling, and long-term battery cycle wear.',
             },
           ],
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     }
-    if (url.includes('/api/comments/tree')) {
-      return new Response(
-        JSON.stringify({
-          data: [
-            {
-              kind: 't1',
-              data: {
-                score: 27,
-                body: 'Yes, just record a video of the dead laptop before pickup.',
-                replies: '',
-              },
-            },
-          ],
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
-    }
-    return new Response(null, { status: 404 });
+    return new Response('Forbidden', { status: 403 });
   };
 
-  const res = await fetchAndExtractThreadFromUrl(
-    'https://www.reddit.com/r/LaptopDealsIndia/comments/1yftdhn/pulled_the_trigger/',
-    {
-      fetchFn: blockedWithArchiveFetch,
-      dnsLookup: PUBLIC_DNS,
-      redditCredentials: null,
-    },
-  );
+  const firstRes = await fetchAndExtractThreadFromUrl('https://forum.example.com/t/123', {
+    fetchFn: fallbackFetch,
+    dnsLookup: PUBLIC_DNS,
+    tavilyApiKey: 'tvly-test',
+    skipCache: false,
+  });
+  assert.equal(firstRes.sourceLabel, 'forum.example.com');
+  assert.match(firstRes.sourceText, /brushless motors/);
+  assert.deepEqual(seenUrls, [
+    'https://forum.example.com/t/123',
+    'https://api.tavily.com/extract',
+  ]);
 
-  assert.equal(res.sourceLabel, 'reddit.com');
-  assert.match(res.sourceText, /Laptop deal check/);
-  assert.match(res.sourceText, /\(27 pts\) Yes, just record a video/);
+  // Second call hits 1-hour server cache without calling fetchFn again
+  const secondRes = await fetchAndExtractThreadFromUrl('https://forum.example.com/t/123', {
+    fetchFn: fallbackFetch,
+    dnsLookup: PUBLIC_DNS,
+    tavilyApiKey: 'tvly-test',
+    skipCache: false,
+  });
+  assert.equal(secondRes.sourceText, firstRes.sourceText);
+  assert.equal(seenUrls.length, 2);
+  clearLinkCacheForTests();
+
+  // Double failure returns the calm specific fallback message
+  await assert.rejects(
+    () =>
+      fetchAndExtractThreadFromUrl('https://blocked.example.com/post', {
+        fetchFn: async () => new Response('Forbidden', { status: 403 }),
+        dnsLookup: PUBLIC_DNS,
+        tavilyApiKey: 'tvly-test',
+      }),
+    (err: unknown) =>
+      err instanceof LinkFetchError &&
+      err.code === 'LINK_FETCH_FAILED' &&
+      err.message === DEFAULT_LINK_ERROR_MESSAGE,
+  );
 });
 
 test('extractHtmlText strips scripts, styles, nav, footers, ads, and collapses whitespace', () => {
@@ -544,51 +621,6 @@ test('extractRedditVideos and extractHtmlVideos extract Reddit native, crosspost
     dnsLookup: PUBLIC_DNS,
   });
   assert.equal(fetched.videos.length, 4);
-
-  const archiveVideoFetch: typeof fetch = async (input) => {
-    const url = String(input);
-    if (url.includes('www.reddit.com')) {
-      return new Response('<html><title>Blocked</title></html>', {
-        status: 403,
-        headers: { 'content-type': 'text/html' },
-      });
-    }
-    if (url.includes('/api/posts/ids')) {
-      return new Response(
-        JSON.stringify({
-          data: [
-            {
-              title: 'Monitor backlight bleed clip',
-              selftext: 'Recording from phone camera.',
-              secure_media: {
-                reddit_video: {
-                  fallback_url: 'https://v.redd.it/bleed99/DASH_480.mp4?source=fallback',
-                  duration: 12,
-                },
-              },
-            },
-          ],
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
-    }
-    return new Response(JSON.stringify({ data: [] }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-  };
-
-  const archiveVideoRes = await fetchAndExtractThreadFromUrl(
-    'https://www.reddit.com/r/Monitors/comments/abc99/bleed_clip/',
-    {
-      fetchFn: archiveVideoFetch,
-      dnsLookup: PUBLIC_DNS,
-      redditCredentials: null,
-    },
-  );
-  assert.equal(archiveVideoRes.videos.length, 1);
-  assert.equal(archiveVideoRes.videos[0].url, 'https://v.redd.it/bleed99/DASH_480.mp4?source=fallback');
-
   assert.equal(redditVideos[0].hlsUrl, 'https://v.redd.it/wobble1/HLSPlaylist.m3u8');
 
   const mpdWithAudio = `<?xml version="1.0" encoding="UTF-8"?>
@@ -641,7 +673,7 @@ test('extractRedditVideos and extractHtmlVideos extract Reddit native, crosspost
   assert.equal(resolvedViaHead[0].audioUrl, 'https://v.redd.it/clip77/DASH_audio.mp4');
 });
 
-test('RateLimiter enforces 8 summaries/hr, 30 asks/hr, and global DAILY_LIMIT', () => {
+test('RateLimiter enforces 8 summaries/hr, 30 asks/hr, 24 prefetches/hr, and global DAILY_LIMIT', () => {
   const limiter = new RateLimiter(10);
   const t0 = Date.UTC(2026, 11, 8, 10, 0, 0);
 
@@ -658,6 +690,14 @@ test('RateLimiter enforces 8 summaries/hr, 30 asks/hr, and global DAILY_LIMIT', 
   const hitDaily = limiter.checkAsk('5.6.7.8', t0 + 12000);
   assert.equal(hitDaily.allowed, false);
   assert.equal(hitDaily.message, 'Daily limit reached. Try again tomorrow.');
+
+  const prefetchLimiter = new RateLimiter(100);
+  for (let i = 0; i < LINK_PREFETCHES_PER_HOUR; i += 1) {
+    assert.equal(prefetchLimiter.checkPrefetch('9.9.9.9', t0 + i * 10).allowed, true);
+  }
+  const overPrefetch = prefetchLimiter.checkPrefetch('9.9.9.9', t0 + 5000);
+  assert.equal(overPrefetch.allowed, false);
+  assert.equal(overPrefetch.reason, 'hourly');
 });
 
 test('Server AI caller falls back Gemini -> NVIDIA and NVIDIA -> Gemini, and reports missing keys', async () => {
@@ -897,6 +937,25 @@ test('Express app rejects cross-origin API requests with 403 and unconfigured se
       body: JSON.stringify({ url: 'javascript:alert(1)' }),
     });
     assert.equal(prefetchEmpty.status, 400);
+
+    // /api/prefetch returns 422 REDDIT_IMPORT_NEEDED for Reddit links when Tavily isn't configured
+    const prefetchReddit = await fetch(`${base}/api/prefetch`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+      },
+      body: JSON.stringify({
+        url: 'https://www.reddit.com/r/BuyItForLife/comments/abc123/chair_thread/',
+      }),
+    });
+    assert.equal(prefetchReddit.status, 422);
+    const prefetchRedditJson = (await prefetchReddit.json()) as {
+      error?: string;
+      code?: string;
+    };
+    assert.equal(prefetchRedditJson.code, 'REDDIT_IMPORT_NEEDED');
+    assert.equal(prefetchRedditJson.error, REDDIT_IMPORT_NEEDED_MESSAGE);
 
     // /api/search rejects cross-origin, empty queries, and unconfigured keys
     const searchCors = await fetch(`${base}/api/search`, {

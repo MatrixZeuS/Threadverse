@@ -38,6 +38,8 @@ import {
   isSingleHttpUrl,
   truncateThreadInput,
 } from './utils/threadParser';
+import { cleanPastedWebText } from './utils/pastedTextCleaner';
+import { parseBookmarkletImportEvent } from './utils/bookmarklet';
 import {
   consumeLandingPrefillPayload,
   ERGO_CHAIR_SAMPLE_SUMMARY,
@@ -173,6 +175,9 @@ export default function App() {
 
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [summaryErrorCode, setSummaryErrorCode] = useState<string | null>(null);
+  const [browserImportTitle, setBrowserImportTitle] = useState<string | null>(null);
+  const [removedClutterLines, setRemovedClutterLines] = useState(0);
+  const [showRedditImportPanel, setShowRedditImportPanel] = useState(false);
   const [isFollowUpLoading, setIsFollowUpLoading] = useState(false);
   const [followUpError, setFollowUpError] = useState<string | null>(null);
 
@@ -184,6 +189,9 @@ export default function App() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const linkInputRef = useRef<HTMLInputElement | null>(null);
   const webSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const runSummarizeRef = useRef<
+    (overrideMode?: InputMode, overrideInput?: string) => Promise<void>
+  >(async () => {});
 
   // Consume optional prefill or navigation intent submitted from the landing page
   useEffect(() => {
@@ -254,6 +262,77 @@ export default function App() {
     }
   }, []);
 
+  // Bookmarklet ?import=1 postMessage handshake (strict origin check, plain text only, auto-summarize)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('import') !== '1') return;
+
+    setActiveView('summarize');
+    setInputMode('text');
+    setIsInputCollapsed(false);
+    setShowRedditImportPanel(false);
+    setSummaryError(null);
+    setSummaryErrorCode(null);
+
+    let imported = false;
+    const handleMessage = (event: MessageEvent) => {
+      const parsed = parseBookmarkletImportEvent(event);
+      if (!parsed || imported) return;
+      imported = true;
+
+      const { cleanedText, removedLines } = cleanPastedWebText(parsed.text);
+      const { text, wasTruncated: truncated } = truncateThreadInput(cleanedText);
+
+      setActiveView('summarize');
+      setInputMode('text');
+      setIsInputCollapsed(false);
+      setThreadText(text);
+      setLinkUrl('');
+      setWasTruncated(truncated);
+      setBrowserImportTitle(parsed.title);
+      setRemovedClutterLines(removedLines);
+      setShowRedditImportPanel(false);
+      setSummaryError(null);
+      setSummaryErrorCode(null);
+
+      try {
+        window.history.replaceState({}, '', '/app');
+      } catch {
+        // Ignore history restriction
+      }
+
+      void runSummarizeRef.current('text', text);
+    };
+
+    window.addEventListener('message', handleMessage);
+
+    let retryTimer: number | undefined;
+    if (window.opener && typeof window.opener.postMessage === 'function') {
+      try {
+        window.opener.postMessage('ready', '*');
+        retryTimer = window.setTimeout(() => {
+          if (!imported && window.opener && typeof window.opener.postMessage === 'function') {
+            try {
+              window.opener.postMessage('ready', '*');
+            } catch {
+              // Ignore cross-origin opener restrictions
+            }
+          }
+        }, 200);
+      } catch {
+        // Ignore cross-origin opener restrictions
+      }
+    }
+
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
@@ -308,6 +387,8 @@ export default function App() {
       activeView !== 'summarize' ||
       inputMode !== 'link' ||
       isInputCollapsed ||
+      showRedditImportPanel ||
+      Boolean(summaryErrorCode) ||
       !isSingleHttpUrl(linkUrl)
     ) {
       setLinkPreview(null);
@@ -329,7 +410,7 @@ export default function App() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [activeView, inputMode, isInputCollapsed, linkUrl]);
+  }, [activeView, inputMode, isInputCollapsed, linkUrl, showRedditImportPanel, summaryErrorCode]);
 
   // --- Web Search handlers ---
 
@@ -433,12 +514,33 @@ export default function App() {
 
   const handleModeChange = (nextMode: InputMode) => {
     setInputMode(nextMode);
+    setShowRedditImportPanel(false);
     setSummaryError(null);
     setSummaryErrorCode(null);
   };
 
   const handleTextChange = (raw: string) => {
-    const { text, wasTruncated: truncated } = truncateThreadInput(raw);
+    if (!raw.trim()) {
+      setThreadText(raw);
+      setWasTruncated(false);
+      setRemovedClutterLines(0);
+      setBrowserImportTitle(null);
+      if (summaryError) {
+        setSummaryError(null);
+        setSummaryErrorCode(null);
+      }
+      return;
+    }
+
+    const isBulkPaste = raw.length - threadText.length >= 40;
+    let nextText = raw;
+    if (isBulkPaste) {
+      const cleaned = cleanPastedWebText(raw);
+      nextText = cleaned.cleanedText;
+      setRemovedClutterLines(cleaned.removedLines);
+    }
+
+    const { text, wasTruncated: truncated } = truncateThreadInput(nextText);
     setThreadText(text);
     setWasTruncated(truncated);
     if (summaryError) {
@@ -449,6 +551,7 @@ export default function App() {
 
   const handleLinkChange = (raw: string) => {
     setLinkUrl(raw);
+    setShowRedditImportPanel(false);
     if (summaryError) {
       setSummaryError(null);
       setSummaryErrorCode(null);
@@ -460,6 +563,9 @@ export default function App() {
     setLinkUrl(url);
     setThreadText('');
     setWasTruncated(false);
+    setBrowserImportTitle(null);
+    setRemovedClutterLines(0);
+    setShowRedditImportPanel(false);
     setInputMode('link');
     setIsInputCollapsed(false);
     setSummaryError(null);
@@ -470,6 +576,7 @@ export default function App() {
   const handleSwitchToTextFromError = () => {
     setInputMode('text');
     setIsInputCollapsed(false);
+    setShowRedditImportPanel(false);
     setSummaryError(null);
     setSummaryErrorCode(null);
     window.setTimeout(() => textareaRef.current?.focus(), 0);
@@ -483,6 +590,9 @@ export default function App() {
     setThreadText('');
     setLinkUrl('');
     setWasTruncated(false);
+    setBrowserImportTitle(null);
+    setRemovedClutterLines(0);
+    setShowRedditImportPanel(false);
     setCurrentSummary(null);
     setCurrentProvider(null);
     setActiveSourceText('');
@@ -517,6 +627,9 @@ export default function App() {
     setThreadText(text);
     setLinkUrl('');
     setWasTruncated(truncated);
+    setBrowserImportTitle(null);
+    setRemovedClutterLines(0);
+    setShowRedditImportPanel(false);
     setSummaryError(null);
     setSummaryErrorCode(null);
     if (!options.focus) {
@@ -545,10 +658,24 @@ export default function App() {
       return;
     }
 
-    const payloadInput = resolvedMode === 'link' ? rawInput.trim() : rawInput;
+    let payloadInput = resolvedMode === 'link' ? rawInput.trim() : rawInput;
+    if (resolvedMode === 'text') {
+      const cleaned = cleanPastedWebText(rawInput);
+      if (cleaned.removedLines > 0) {
+        const { text, wasTruncated: truncated } = truncateThreadInput(cleaned.cleanedText);
+        payloadInput = text;
+        if (overrideInput === undefined) {
+          setThreadText(text);
+          setWasTruncated(truncated);
+          setRemovedClutterLines((prev) => (prev > 0 ? prev : cleaned.removedLines));
+        }
+      }
+    }
+
     const matchedPreview =
       resolvedMode === 'link' && overrideInput === undefined ? linkPreview : null;
 
+    setShowRedditImportPanel(false);
     setIsSummarizing(true);
     setSummarizeStage(resolvedMode === 'link' && !matchedPreview ? 'fetching' : 'summarizing');
     setStreamedSource(matchedPreview);
@@ -624,6 +751,8 @@ export default function App() {
     }
   };
 
+  runSummarizeRef.current = runSummarize;
+
   const handleSummarize = () => {
     void runSummarize();
   };
@@ -636,6 +765,9 @@ export default function App() {
     setLinkUrl(trimmed);
     setThreadText('');
     setWasTruncated(false);
+    setBrowserImportTitle(null);
+    setRemovedClutterLines(0);
+    setShowRedditImportPanel(false);
     setIsInputCollapsed(false);
     setSummaryError(null);
     setSummaryErrorCode(null);
@@ -646,6 +778,9 @@ export default function App() {
     setActiveView('summarize');
     setIsRestoredFromHistory(true);
     setActiveHistoryId(entry.id);
+    setBrowserImportTitle(null);
+    setRemovedClutterLines(0);
+    setShowRedditImportPanel(false);
     if (entry.inputMode === 'link') {
       setInputMode('link');
       setLinkUrl(entry.sourceUrl ?? '');
@@ -859,6 +994,10 @@ export default function App() {
                 isPrefetchingLink={isPrefetchingLink}
                 error={summaryError}
                 errorCode={summaryErrorCode}
+                browserImportTitle={browserImportTitle}
+                removedClutterLines={removedClutterLines}
+                showRedditImportPanel={showRedditImportPanel}
+                onToggleRedditImportPanel={() => setShowRedditImportPanel((prev) => !prev)}
                 onChangeMode={handleModeChange}
                 onChangeText={handleTextChange}
                 onChangeLink={handleLinkChange}
