@@ -53,6 +53,7 @@ import {
 } from '../server/aiService.ts';
 import { LOCALIZED_LABELS } from '../src/utils/i18n.ts';
 import { createApp } from '../server.ts';
+import { handleVercelApiRequest } from '../server/vercelHandler.ts';
 
 const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
 
@@ -2036,6 +2037,38 @@ test('non-English preferStrongModel prioritizes OpenRouter before Groq, puts Gro
   assert.equal(qaRes.answer, LOCALIZED_LABELS.Telugu.threadDoesNotSay);
 });
 
+test('handleVercelApiRequest preserves pre-parsed req.body, normalizes fallback path, and accepts VERCEL_URL origins', async () => {
+  const prevVercelUrl = process.env.VERCEL_URL;
+  process.env.VERCEL_URL = 'threadwise-preview.vercel.app';
 
+  const server = http.createServer((req, res) => {
+    // Simulate Vercel runtime pre-parsing req.body and passing a relative or rewritten path
+    (req as http.IncomingMessage & { body?: unknown }).body = { url: '' };
+    handleVercelApiRequest(req, res, '/api/prefetch');
+  });
 
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
 
+  try {
+    const res = await fetch(`http://127.0.0.1:${address.port}/`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://threadwise-preview.vercel.app',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ url: '' }),
+    });
+    assert.equal(res.status, 400);
+    const json = (await res.json()) as { error?: string };
+    assert.equal(json.error, "That doesn't look like a valid link.");
+  } finally {
+    server.close();
+    if (prevVercelUrl === undefined) {
+      delete process.env.VERCEL_URL;
+    } else {
+      process.env.VERCEL_URL = prevVercelUrl;
+    }
+  }
+});

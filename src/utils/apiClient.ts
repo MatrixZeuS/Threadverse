@@ -12,12 +12,82 @@ import type {
   WebSearchResponse,
 } from '../types/thread';
 
+function normalizeSafeErrorString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === '[object Object]') return null;
+  return trimmed;
+}
+
+export function extractApiErrorInfo(
+  payload: unknown,
+  status: number,
+  fallbackMessage?: string,
+): { message: string; code?: string } {
+  const defaultMsg = fallbackMessage || `Request failed (${status}). Try again.`;
+
+  const directString = normalizeSafeErrorString(payload);
+  if (directString) {
+    return { message: directString };
+  }
+
+  if (!payload || typeof payload !== 'object') {
+    return { message: defaultMsg };
+  }
+
+  const record = payload as Record<string, unknown>;
+  const topCode = normalizeSafeErrorString(record.code) ?? undefined;
+
+  const rawError = record.error;
+  const errorStr = normalizeSafeErrorString(rawError);
+  if (errorStr) {
+    return { message: errorStr, code: topCode };
+  }
+
+  if (rawError && typeof rawError === 'object') {
+    const errObj = rawError as Record<string, unknown>;
+    const nestedCode = normalizeSafeErrorString(errObj.code) ?? topCode;
+    const nestedMessage =
+      normalizeSafeErrorString(errObj.message) ??
+      normalizeSafeErrorString(errObj.error) ??
+      normalizeSafeErrorString(errObj.detail);
+
+    if (nestedMessage) {
+      if (nestedCode === 'NOT_FOUND') {
+        return {
+          message:
+            'The API endpoint could not be found (404). Make sure the server API routes are deployed.',
+          code: nestedCode,
+        };
+      }
+      return { message: nestedMessage, code: nestedCode };
+    }
+
+    if (nestedCode) {
+      return {
+        message: `Server error (${nestedCode}). Try again.`,
+        code: nestedCode,
+      };
+    }
+  }
+
+  const topMessage =
+    normalizeSafeErrorString(record.message) ?? normalizeSafeErrorString(record.detail);
+  if (topMessage) {
+    return { message: topMessage, code: topCode };
+  }
+
+  return { message: defaultMsg, code: topCode };
+}
+
 export class ApiClientError extends Error {
   readonly status: number;
   readonly code?: string;
 
   constructor(message: string, status: number, code?: string) {
-    super(message);
+    const safeMessage =
+      normalizeSafeErrorString(message) || `Request failed (${status}). Try again.`;
+    super(safeMessage);
     this.name = 'ApiClientError';
     this.status = status;
     this.code = code;
@@ -48,17 +118,46 @@ export interface PrefetchResponse {
 
 export type SummarizeStage = 'fetching' | 'summarizing';
 
-async function parseErrorResponse(res: Response): Promise<ApiClientError> {
-  try {
-    const data = (await res.json()) as { error?: string; code?: string };
-    return new ApiClientError(
-      data.error || `Request failed (${res.status}). Try again.`,
-      res.status,
-      data.code,
-    );
-  } catch {
-    return new ApiClientError(`Request failed (${res.status}). Try again.`, res.status);
+export async function parseErrorResponse(res: Response): Promise<ApiClientError> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+  if (contentType.includes('application/json') || !contentType) {
+    try {
+      const rawText = await res.text();
+      if (rawText.trim()) {
+        const parsed = JSON.parse(rawText) as unknown;
+        const info = extractApiErrorInfo(parsed, res.status);
+        return new ApiClientError(info.message, res.status, info.code);
+      }
+    } catch {
+      // Fall through to status-based fallback below
+    }
+  } else {
+    try {
+      const text = (await res.text()).trim();
+      if (text && !text.startsWith('<') && text.length <= 240) {
+        return new ApiClientError(text, res.status);
+      }
+    } catch {
+      // Ignore body read failures
+    }
   }
+
+  if (res.status === 404) {
+    return new ApiClientError(
+      'The API endpoint was not found (404). Make sure the server API routes are deployed.',
+      404,
+      'NOT_FOUND',
+    );
+  }
+  if (res.status === 504) {
+    return new ApiClientError(
+      'The request timed out on the server (504). Try again or paste the thread text.',
+      504,
+    );
+  }
+
+  return new ApiClientError(`Request failed (${res.status}). Try again.`, res.status);
 }
 
 export async function prefetchLinkViaServer(
@@ -73,6 +172,8 @@ export async function prefetchLinkViaServer(
       body: JSON.stringify({ url }),
     });
     if (!res.ok) return null;
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) return null;
     return (await res.json()) as PrefetchResponse;
   } catch {
     return null;
@@ -107,6 +208,12 @@ export async function summarizeViaServer(params: {
 
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   if (!contentType.includes('text/event-stream') || !res.body) {
+    if (!contentType.includes('application/json')) {
+      throw new ApiClientError(
+        'The server returned an unexpected response instead of summary data. Check that the API routes are deployed.',
+        res.status || 502,
+      );
+    }
     return (await res.json()) as SummarizeResponse;
   }
 
@@ -143,12 +250,14 @@ export async function summarizeViaServer(params: {
     } else if (eventName === 'result') {
       finalResult = parsed as SummarizeResponse;
     } else if (eventName === 'error' && parsed && typeof parsed === 'object') {
-      const errObj = parsed as { error?: string; code?: string; status?: number };
-      throw new ApiClientError(
-        errObj.error || 'Unable to summarize the thread. Try again.',
-        errObj.status || 500,
-        errObj.code,
+      const errObj = parsed as { status?: number };
+      const status = typeof errObj.status === 'number' ? errObj.status : 500;
+      const info = extractApiErrorInfo(
+        parsed,
+        status,
+        'Unable to summarize the thread. Try again.',
       );
+      throw new ApiClientError(info.message, status, info.code);
     }
   };
 
@@ -204,6 +313,13 @@ export async function askFollowUpViaServer(params: {
     throw await parseErrorResponse(res);
   }
 
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    throw new ApiClientError(
+      'The server returned an unexpected response instead of an answer. Check that the API routes are deployed.',
+      res.status || 502,
+    );
+  }
   return (await res.json()) as AskResponse;
 }
 
@@ -230,5 +346,12 @@ export async function searchWebViaServer(params: {
     throw await parseErrorResponse(res);
   }
 
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    throw new ApiClientError(
+      'The server returned an unexpected response instead of search results. Check that the API routes are deployed.',
+      res.status || 502,
+    );
+  }
   return (await res.json()) as WebSearchResponse;
 }
