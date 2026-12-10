@@ -101,6 +101,8 @@ interface SummaryFeedProps {
   sourceText: string;
   sourceUrl?: string | null;
   sourceLabel?: string | null;
+  sourceNote?: string | null;
+  isMature?: boolean;
   sourceChars?: number | null;
   images?: ThreadImage[];
   videos?: ThreadVideo[];
@@ -262,6 +264,8 @@ export function SummaryFeed({
   sourceText,
   sourceUrl,
   sourceLabel,
+  sourceNote,
+  isMature = false,
   images = [],
   videos = [],
   checkedActions = [],
@@ -1280,11 +1284,37 @@ export function SummaryFeed({
             </div>
           </div>
 
-          {/* Title + Prominent Highlight Bar + TL;DR */}
+          {/* Title + Muted Archive Note / Mature Notice + Prominent Highlight Bar + TL;DR */}
           <div style={staggerStyle(0)} className={revealClass}>
-            <h1 className="font-display text-[28px] sm:text-[32px] font-bold tracking-[-0.025em] leading-[1.15] text-[#0F1419] dark:text-[#F2F2F3] pb-3 text-balance">
+            <h1 className="font-display text-[28px] sm:text-[32px] font-bold tracking-[-0.025em] leading-[1.15] text-[#0F1419] dark:text-[#F2F2F3] pb-2 text-balance">
               <LinkifiedText text={summary.title} terms={activeTerms} />
             </h1>
+            {(sourceNote ||
+              isMature ||
+              summary.content_note === 'mature' ||
+              summary.content_note === 'disturbing') && (
+              <div className="pb-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
+                {sourceNote && (
+                  <p
+                    data-testid="source-note"
+                    className="text-[#4B5563] dark:text-[#9CA3AF]"
+                  >
+                    {sourceNote}
+                  </p>
+                )}
+                {(isMature ||
+                  summary.content_note === 'mature' ||
+                  summary.content_note === 'disturbing') && (
+                  <span
+                    data-testid="mature-content-label"
+                    className="inline-flex items-center gap-1.5 font-medium text-[#9A5200] dark:text-[#F5B13D]"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Contains mature language or themes</span>
+                  </span>
+                )}
+              </div>
+            )}
 
             {/* Prominent Top Highlight Bar */}
             <div

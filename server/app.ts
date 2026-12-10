@@ -21,11 +21,16 @@ import {
 import {
   LinkFetchError,
   LinkValidationError,
-  fetchAndExtractThreadFromUrl,
+  discardHeldMatureThread,
+  getHeldMatureThread,
+  holdMatureThread,
+  logFetchLinkTelemetry,
   resolveRedditVideoAudioUrls,
+  routeLink,
 } from './linkFetcher.ts';
 import {
   AiServiceError,
+  MATURE_CONTENT_ERROR_MESSAGE,
   askFollowUpServer,
   hasAnyAiProvider,
   hasAnySearchProvider,
@@ -310,6 +315,132 @@ export function createApp() {
     next();
   });
 
+  // Routed link fetch & pre-check endpoint (step 1 of two-step serverless pipeline)
+  app.post('/api/fetch-link', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+
+      if (body.action === 'discard') {
+        const holdId = typeof body.holdId === 'string' ? body.holdId.trim() : '';
+        if (holdId) {
+          discardHeldMatureThread(holdId);
+        }
+        res.json({ ok: true });
+        return;
+      }
+
+      const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+      const matureMode = Boolean(body.matureMode);
+      if (!rawUrl) {
+        res.status(400).json({ error: "That doesn't look like a valid link." });
+        return;
+      }
+
+      const decision = limiter.checkPrefetch(getClientIp(req));
+      if (!decision.allowed) {
+        res.status(429).json({ error: decision.message });
+        return;
+      }
+
+      const result = await routeLink(rawUrl, matureMode);
+      logFetchLinkTelemetry({
+        ok: true,
+        route: result.route,
+        step: result.step,
+        status: result.httpStatus,
+        durationMs: result.durationMs,
+      });
+
+      if (result.status === 'needs_mature') {
+        const holdId = holdMatureThread({
+          postId: result.postId,
+          title: result.title,
+          source: result.source,
+          sourceNote: result.sourceNote,
+          sourceText: result.sourceText,
+          images: result.images,
+          videos: result.videos,
+          estimatedComments: result.estimatedComments,
+          isNewThread: result.isNewThread,
+        });
+
+        res.json({
+          status: 'needs_mature',
+          holdId,
+          title: result.title,
+          source: result.source,
+          over18: true,
+          text: '',
+          images: [],
+          videos: [],
+          estimatedComments: result.estimatedComments,
+          isNewThread: Boolean(result.isNewThread),
+          sourceNote: result.sourceNote,
+          route: result.route,
+          step: result.step,
+          httpStatus: result.httpStatus,
+          durationMs: result.durationMs,
+        });
+        return;
+      }
+
+      res.json({
+        status: 'ok',
+        text: result.text,
+        title: result.title,
+        source: result.source,
+        over18: result.over18,
+        charCount: result.charCount,
+        images: result.images,
+        videos: result.videos,
+        estimatedComments: result.estimatedComments,
+        isNewThread: Boolean(result.isNewThread),
+        sourceNote: result.sourceNote,
+        route: result.route,
+        step: result.step,
+        httpStatus: result.httpStatus,
+        durationMs: result.durationMs,
+      });
+    } catch (err) {
+      if (err instanceof LinkValidationError) {
+        logFetchLinkTelemetry({
+          ok: false,
+          route: err.route,
+          step: err.step,
+          status: err.httpStatus,
+          durationMs: err.durationMs,
+        });
+        res.status(400).json({
+          error: err.message,
+          route: err.route,
+          step: err.step,
+          httpStatus: err.httpStatus,
+          durationMs: err.durationMs,
+        });
+        return;
+      }
+      if (err instanceof LinkFetchError) {
+        logFetchLinkTelemetry({
+          ok: false,
+          route: err.route,
+          step: err.step,
+          status: err.httpStatus,
+          durationMs: err.durationMs,
+        });
+        res.status(422).json({
+          error: err.message,
+          code: err.code,
+          route: err.route,
+          step: err.step,
+          httpStatus: err.httpStatus,
+          durationMs: err.durationMs,
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to fetch that link right now.' });
+    }
+  });
+
   // Background URL prefetch to warm link cache before the user submits
   app.post('/api/prefetch', async (req: Request, res: Response) => {
     try {
@@ -326,7 +457,14 @@ export function createApp() {
         return;
       }
 
-      const fetched = await fetchAndExtractThreadFromUrl(rawUrl);
+      const fetched = await routeLink(rawUrl, Boolean(body.matureMode));
+      if (fetched.status === 'needs_mature') {
+        res.status(422).json({
+          error: MATURE_CONTENT_ERROR_MESSAGE,
+          code: 'MATURE_CONTENT_BLOCKED',
+        });
+        return;
+      }
       res.json({
         source_label: fetched.sourceLabel,
         char_count: fetched.charCount,
@@ -366,24 +504,36 @@ export function createApp() {
 
     res.on('close', clearKeepAlive);
 
+    let resolvedSourceText = '';
+    let resolvedSourceLabel = 'pasted text';
+    let resolvedSourceNote: string | undefined;
+    let resolvedTitle = '';
+    let resolvedImages: ThreadImage[] = [];
+    let resolvedVideos: ThreadVideo[] = [];
+    let effectiveMatureMode = false;
+
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
+      const holdId = typeof body.holdId === 'string' ? body.holdId.trim() : '';
+      effectiveMatureMode = Boolean(body.matureMode);
       const mode = body.mode === 'link' ? 'link' : body.mode === 'text' ? 'text' : null;
       const rawInput = typeof body.input === 'string' ? body.input : '';
 
-      if (!mode) {
-        res.status(400).json({ error: 'Choose either Paste text or From link.' });
-        return;
-      }
+      if (!holdId) {
+        if (!mode) {
+          res.status(400).json({ error: 'Choose either Paste text or From link.' });
+          return;
+        }
 
-      if (mode === 'text' && !rawInput.trim()) {
-        res.status(400).json({ error: 'Paste the thread text first.' });
-        return;
-      }
+        if (mode === 'text' && !rawInput.trim()) {
+          res.status(400).json({ error: 'Paste the thread text first.' });
+          return;
+        }
 
-      if (mode === 'link' && !rawInput.trim()) {
-        res.status(400).json({ error: "That doesn't look like a valid link." });
-        return;
+        if (mode === 'link' && !rawInput.trim()) {
+          res.status(400).json({ error: "That doesn't look like a valid link." });
+          return;
+        }
       }
 
       const length: SummaryLength = VALID_LENGTHS.has(body.length as SummaryLength)
@@ -422,52 +572,191 @@ export function createApp() {
         }, 10_000);
       }
 
-      let sourceText = '';
-      let sourceLabel = 'pasted text';
-      let images: ThreadImage[] = [];
-      let videos: ThreadVideo[] = [];
+      let isMature = Boolean(body.is_mature);
 
-      if (mode === 'link') {
-        sendSse('stage', { stage: 'fetching' });
-        const fetched = await fetchAndExtractThreadFromUrl(rawInput);
-        sourceText = fetched.sourceText;
-        sourceLabel = fetched.sourceLabel;
-        images = fetched.images;
-        videos = fetched.videos;
+      if (holdId) {
+        const held = getHeldMatureThread(holdId);
+        if (!held) {
+          const expiredMsg = 'That held thread expired. Paste or fetch it again.';
+          if (sseOpen) {
+            sendSse('error', { error: expiredMsg, status: 410 });
+            res.end();
+          } else {
+            res.status(410).json({ error: expiredMsg });
+          }
+          return;
+        }
+        if (!effectiveMatureMode) {
+          const matureErrPayload = {
+            error: MATURE_CONTENT_ERROR_MESSAGE,
+            code: 'MATURE_CONTENT_BLOCKED',
+            status: 422,
+            holdId,
+            title: held.title,
+            source: held.source,
+            source_note: held.sourceNote,
+            isMatureTrigger: true,
+          };
+          if (sseOpen) {
+            sendSse('error', matureErrPayload);
+            res.end();
+          } else {
+            res.status(422).json(matureErrPayload);
+          }
+          return;
+        }
+
+        resolvedSourceText = held.sourceText;
+        resolvedSourceLabel = held.source;
+        resolvedSourceNote = held.sourceNote;
+        resolvedTitle = held.title;
+        resolvedImages = held.images;
+        resolvedVideos = held.videos;
+        isMature = true;
+
         sendSse('source', {
-          source_label: sourceLabel,
+          source_label: resolvedSourceLabel,
+          char_count: resolvedSourceText.length,
+          images: resolvedImages,
+          videos: resolvedVideos,
+          estimated_comments: held.estimatedComments,
+        });
+      } else if (mode === 'link') {
+        sendSse('stage', { stage: 'fetching' });
+        const fetched = await routeLink(rawInput, effectiveMatureMode);
+        if (fetched.status === 'needs_mature') {
+          const nextHoldId = holdMatureThread({
+            postId: fetched.postId,
+            title: fetched.title,
+            source: fetched.source,
+            sourceNote: fetched.sourceNote,
+            sourceText: fetched.sourceText,
+            images: fetched.images,
+            videos: fetched.videos,
+            estimatedComments: fetched.estimatedComments,
+            isNewThread: fetched.isNewThread,
+          });
+          const maturePayload = {
+            error: MATURE_CONTENT_ERROR_MESSAGE,
+            code: 'MATURE_CONTENT_BLOCKED',
+            status: 422,
+            holdId: nextHoldId,
+            title: fetched.title,
+            source: fetched.source,
+            source_note: fetched.sourceNote,
+            isMatureTrigger: true,
+          };
+          clearKeepAlive();
+          if (sseOpen) {
+            sendSse('error', maturePayload);
+            res.end();
+          } else {
+            res.status(422).json(maturePayload);
+          }
+          return;
+        }
+        resolvedSourceText = fetched.sourceText;
+        resolvedSourceLabel = fetched.sourceLabel;
+        resolvedSourceNote = fetched.sourceNote;
+        resolvedTitle = fetched.title;
+        resolvedImages = fetched.images;
+        resolvedVideos = fetched.videos;
+        isMature = isMature || fetched.over18;
+        sendSse('source', {
+          source_label: resolvedSourceLabel,
           char_count: fetched.charCount,
-          images,
-          videos,
-          estimated_comments: estimateCommentCount(sourceText),
+          images: resolvedImages,
+          videos: resolvedVideos,
+          estimated_comments: estimateCommentCount(resolvedSourceText),
         });
       } else {
-        sourceText = truncateThreadInput(rawInput).text;
-        images = extractImageUrlsFromText(sourceText);
-        videos = await resolveRedditVideoAudioUrls(extractVideoUrlsFromText(sourceText));
+        resolvedSourceText = truncateThreadInput(rawInput).text;
+        resolvedSourceLabel =
+          typeof body.source_label === 'string' && body.source_label.trim()
+            ? body.source_label.trim().slice(0, 120)
+            : 'pasted text';
+        resolvedSourceNote =
+          typeof body.source_note === 'string' && body.source_note.trim()
+            ? body.source_note.trim().slice(0, 220)
+            : undefined;
+        resolvedTitle =
+          resolvedSourceText
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find((l) => l.length > 0)
+            ?.slice(0, 140) || 'Thread discussion';
+
+        const suppliedImages = Array.isArray(body.images)
+          ? (body.images as unknown[])
+              .filter(
+                (item): item is ThreadImage =>
+                  Boolean(
+                    item &&
+                      typeof item === 'object' &&
+                      typeof (item as { url?: unknown }).url === 'string' &&
+                      /^https?:\/\//i.test((item as { url: string }).url) &&
+                      typeof (item as { alt?: unknown }).alt === 'string',
+                  ),
+              )
+              .slice(0, 6)
+          : null;
+
+        const suppliedVideos = Array.isArray(body.videos)
+          ? (body.videos as unknown[])
+              .filter(
+                (item): item is ThreadVideo =>
+                  Boolean(
+                    item &&
+                      typeof item === 'object' &&
+                      typeof (item as { url?: unknown }).url === 'string' &&
+                      /^https?:\/\//i.test((item as { url: string }).url) &&
+                      typeof (item as { title?: unknown }).title === 'string',
+                  ),
+              )
+              .slice(0, 6)
+          : null;
+
+        resolvedImages =
+          suppliedImages && suppliedImages.length > 0
+            ? suppliedImages
+            : extractImageUrlsFromText(resolvedSourceText);
+        resolvedVideos =
+          suppliedVideos && suppliedVideos.length > 0
+            ? suppliedVideos
+            : await resolveRedditVideoAudioUrls(extractVideoUrlsFromText(resolvedSourceText));
+
         sendSse('source', {
-          source_label: 'pasted text',
-          char_count: sourceText.length,
-          images,
-          videos,
-          estimated_comments: estimateCommentCount(sourceText),
+          source_label: resolvedSourceLabel,
+          char_count: resolvedSourceText.length,
+          images: resolvedImages,
+          videos: resolvedVideos,
+          estimated_comments: estimateCommentCount(resolvedSourceText),
         });
       }
 
       sendSse('stage', { stage: 'summarizing' });
 
       const { summary, provider } = await summarizeThreadServer({
-        sourceText,
+        sourceText: resolvedSourceText,
         options: { length, language, focus },
+        matureMode: effectiveMatureMode,
         config,
       });
 
+      const finalIsMature = Boolean(
+        isMature ||
+          summary.content_note === 'mature' ||
+          summary.content_note === 'disturbing',
+      );
+
       const payload = {
         result: summary,
-        source_text: sourceText,
-        source_label: sourceLabel,
-        images,
-        videos,
+        source_text: resolvedSourceText,
+        source_label: resolvedSourceLabel,
+        ...(resolvedSourceNote ? { source_note: resolvedSourceNote } : {}),
+        ...(finalIsMature ? { is_mature: true } : {}),
+        images: resolvedImages,
+        videos: resolvedVideos,
         provider,
       };
 
@@ -480,32 +769,69 @@ export function createApp() {
       }
     } catch (err) {
       clearKeepAlive();
-      const sendErr = (status: number, message: string, code?: string) => {
+      const sendErr = (status: number, extra: Record<string, unknown>) => {
         if (sseOpen) {
-          sendSse('error', { error: message, code, status });
+          sendSse('error', { ...extra, status });
           res.end();
         } else {
-          res.status(status).json(code ? { error: message, code } : { error: message });
+          res.status(status).json(extra);
         }
       };
 
       if (err instanceof LinkValidationError) {
-        sendErr(400, err.message);
+        sendErr(400, {
+          error: err.message,
+          route: err.route,
+          step: err.step,
+          httpStatus: err.httpStatus,
+          durationMs: err.durationMs,
+        });
         return;
       }
       if (err instanceof LinkFetchError) {
-        sendErr(422, err.message, err.code);
+        sendErr(422, {
+          error: err.message,
+          code: err.code,
+          route: err.route,
+          step: err.step,
+          httpStatus: err.httpStatus,
+          durationMs: err.durationMs,
+        });
         return;
       }
       if (err instanceof AiServiceError) {
-        sendErr(err.statusCode, err.message);
+        if (err.code === 'MATURE_CONTENT_BLOCKED' && !effectiveMatureMode && resolvedSourceText) {
+          const heldId = holdMatureThread({
+            title: resolvedTitle || 'Thread discussion',
+            source: resolvedSourceLabel,
+            sourceNote: resolvedSourceNote,
+            sourceText: resolvedSourceText,
+            images: resolvedImages,
+            videos: resolvedVideos,
+            estimatedComments: estimateCommentCount(resolvedSourceText),
+          });
+          sendErr(err.statusCode, {
+            error: err.message,
+            code: err.code,
+            holdId: heldId,
+            title: resolvedTitle || 'Thread discussion',
+            source: resolvedSourceLabel,
+            ...(resolvedSourceNote ? { source_note: resolvedSourceNote } : {}),
+            isMatureTrigger: true,
+          });
+          return;
+        }
+        sendErr(
+          err.statusCode,
+          err.code ? { error: err.message, code: err.code } : { error: err.message },
+        );
         return;
       }
       console.error(
         '[Threadwise] Unexpected /api/summarize error:',
         err instanceof Error ? err.message : String(err),
       );
-      sendErr(500, 'Something went wrong while summarizing. Try again.');
+      sendErr(500, { error: 'Something went wrong while summarizing. Try again.' });
     } finally {
       clearKeepAlive();
     }
@@ -519,6 +845,7 @@ export function createApp() {
       const language: SummaryLanguage = VALID_LANGUAGES.has(body.language as SummaryLanguage)
         ? (body.language as SummaryLanguage)
         : 'English';
+      const matureMode = Boolean(body.matureMode);
 
       if (!rawSource.trim()) {
         res.status(400).json({ error: 'Paste or load a thread first.' });
@@ -565,13 +892,16 @@ export function createApp() {
         question: rawQuestion.slice(0, 1000),
         history,
         language,
+        matureMode,
         config,
       });
 
       res.json({ answer, provider });
     } catch (err) {
       if (err instanceof AiServiceError) {
-        res.status(err.statusCode).json({ error: err.message });
+        res
+          .status(err.statusCode)
+          .json(err.code ? { error: err.message, code: err.code } : { error: err.message });
         return;
       }
       console.error(

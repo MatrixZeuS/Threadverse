@@ -2,6 +2,7 @@ import type {
   ActualProvider,
   ComparisonOption,
   ComparisonRow,
+  ContentNote,
   MentionedItem,
   MentionedItemWithCount,
   RawThreadSummary,
@@ -100,6 +101,7 @@ Length & depth constraints (${options.length}):
 - Include up to ${maxItems} thorough items in each array (agreement, disagreements, mentioned_items, key_quotes, caveats) whenever the thread supports them.
 - Write substantive, informative prose rather than terse fragments (up to ~${maxWords} words per item where supported by the thread).
 - Write all descriptive text values in ${options.language}. Keep JSON property names, "thread_type", and "sentiment" enum values strictly in English.
+- Summarize normal discussions objectively even when commenters use casual slang, profanity, relationship talk, or heated debate. Only refuse if the thread contains genuinely explicit 18+ pornographic or sexually explicit adult material.
 ${focusLine}
 Return a single JSON object matching this exact schema:
 {
@@ -115,9 +117,10 @@ Return a single JSON object matching this exact schema:
   "caveats": ["specific warnings, edge cases, or missing context commenters flagged"],
   "action_items": ["practical next steps, checks, or things to verify recommended by commenters (empty array if none apply)"],
   "highlighted_words": ["important keywords, prices, specs, or recurring terms from the thread"],
-  "comparisons": [{"aspect": "Price, durability, or feature", "options": [{"name": "Option A", "detail": "thorough comparison note"}, {"name": "Option B", "detail": "thorough comparison note"}]}]
+  "comparisons": [{"aspect": "Price, durability, or feature", "options": [{"name": "Option A", "detail": "thorough comparison note"}, {"name": "Option B", "detail": "thorough comparison note"}]}],
+  "content_note": "none | mature | disturbing"
 }
-Note: "agreement_level" must be an integer from 0 to 100 estimating how much commenters agree.`;
+Note: "agreement_level" must be an integer from 0 to 100 estimating how much commenters agree. Set "content_note" to "none" for normal discussions (including casual slang, profanity, relationship talk, heated debate, health, or news); set it to "mature" only for explicit 18+ adult sexual/NSFW content, or "disturbing" only for graphic violence, gore, or self-harm encouragement.`;
 }
 
 export function buildSummaryUserMessage(
@@ -242,6 +245,13 @@ export function parseRawSummaryJson(raw: string): RawThreadSummary {
         .filter((c) => c.aspect.length > 0 && c.options.length >= 2)
     : [];
 
+  const rawContentNote =
+    typeof obj.content_note === 'string' ? obj.content_note.toLowerCase().trim() : '';
+  const content_note: ContentNote | undefined =
+    rawContentNote === 'mature' || rawContentNote === 'disturbing' || rawContentNote === 'none'
+      ? (rawContentNote as ContentNote)
+      : undefined;
+
   return {
     title: obj.title.trim(),
     tldr: obj.tldr.trim(),
@@ -256,6 +266,7 @@ export function parseRawSummaryJson(raw: string): RawThreadSummary {
     action_items: toStringArray(obj.action_items),
     highlighted_words: toStringArray(obj.highlighted_words),
     comparisons,
+    ...(content_note && content_note !== 'none' ? { content_note } : {}),
   };
 }
 
@@ -463,6 +474,9 @@ export function finalizeSummary(raw: RawThreadSummary, sourceText: string): Thre
     comparisons: (raw.comparisons ?? []).slice(0, 6),
     estimated_comments: estimateCommentCount(sourceText),
     ...(raw.language_fallback_note ? { language_fallback_note: raw.language_fallback_note } : {}),
+    ...(raw.content_note && raw.content_note !== 'none'
+      ? { content_note: raw.content_note }
+      : {}),
   };
 }
 

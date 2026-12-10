@@ -1,5 +1,14 @@
 import crypto from 'node:crypto';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import {
+  BlockedReason,
+  FinishReason,
+  GoogleGenAI,
+  HarmBlockThreshold,
+  HarmCategory,
+  ThinkingLevel,
+  type GenerateContentResponse,
+  type SafetyRating,
+} from '@google/genai';
 import type {
   ActualProvider,
   ChatMessage,
@@ -47,12 +56,85 @@ export const DEFAULT_NVIDIA_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
 export const FAST_BACKUP_NVIDIA_MODEL = 'google/gemma-3-12b-it';
 export const DEFAULT_NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1';
 export const DEFAULT_OPENROUTER_MODEL = 'openrouter/auto';
+export const FREE_OPENROUTER_MODEL = 'openrouter/free';
 export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
 export const TAVILY_SEARCH_ENDPOINT = 'https://api.tavily.com/search';
 export const SEARCH_NO_RESULTS_MESSAGE =
   'No results found. Try different words, or paste the thread text.';
 export const SEARCH_MONTHLY_LIMIT_MESSAGE =
   'Search limit reached for this month. You can still paste a thread or a link.';
+export const MATURE_CONTENT_ERROR_MESSAGE =
+  'This content appears to contain explicit or mature (18+) material and cannot be summarized.';
+
+export const DEFAULT_GEMINI_SAFETY_SETTINGS = [
+  {
+    category: HarmCategory.HARM_CATEGORY_HARASSMENT,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+  {
+    category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+  {
+    category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+  {
+    category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+    threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+  },
+];
+
+const EXPLICIT_MATURE_PATTERNS: RegExp[] = [
+  /\b(?:pornhub|xvideos|xnxx|xhamster|redtube|youporn|spankbang|eporner|chaturbate|brazzers|bangbros|naughtyamerica|hentaihaven|hanime|nhentai)\.(?:com|net|org|tv|xxx)\b/i,
+  /https?:\/\/(?:www\.|m\.)?rule34\.(?:xxx|paheal\.net)\b/i,
+  /\b(?:hardcore\s+porn(?:ography)?|porn\s+video|watch\s+porn|free\s+porn|amateur\s+porn|gay\s+porn|lesbian\s+porn|stepmom\s+porn|hentai\s+porn|porn\s+site|xxx\s+video|sex\s+tape)\b/i,
+  /\b(?:blowjob|handjob|rimjob|footjob|titjob|cumshot|creampie|gangbang|bukkake|deepthroat|doggystyle|facefuck(?:ing)?)\b/i,
+  /\b(?:leaked\s+nudes|nude\s+pics|sexting\s+nudes|erotic\s+roleplay|sexually\s+explicit\s+roleplay)\b/i,
+  /\b(?:masturbat(?:e|ed|ing|ion)\s+(?:to|with|video|porn)|suck(?:ing|ed)\s+(?:his|my|a)\s+(?:dick|cock)|eat(?:ing)?\s+(?:her|my)\s+pussy|fuck(?:ing|ed)\s+(?:her|him|me)\s+(?:hard|raw|asshole)|anal\s+(?:sex|penetration|creampie)|vaginal\s+penetration)\b/i,
+];
+
+export function isExplicitMatureContent(text: string): boolean {
+  const sample = (text || '').trim();
+  if (!sample) return false;
+  return EXPLICIT_MATURE_PATTERNS.some((pattern) => pattern.test(sample));
+}
+
+export function extractGeminiResponseTextOrThrow(
+  response: Pick<GenerateContentResponse, 'text' | 'promptFeedback' | 'candidates'>,
+): string | undefined {
+  const text = typeof response.text === 'string' ? response.text : undefined;
+  if (text && text.trim().length > 0) {
+    return text;
+  }
+
+  const promptFeedback = response.promptFeedback;
+  const candidate = response.candidates?.[0];
+  const safetyRatings: SafetyRating[] = [
+    ...(Array.isArray(promptFeedback?.safetyRatings) ? promptFeedback.safetyRatings : []),
+    ...(Array.isArray(candidate?.safetyRatings) ? candidate.safetyRatings : []),
+  ];
+
+  const isSexuallyExplicitBlocked = safetyRatings.some(
+    (rating) =>
+      rating?.category === HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT &&
+      (rating.blocked === true || rating.probability === 'HIGH'),
+  );
+
+  if (
+    isSexuallyExplicitBlocked ||
+    promptFeedback?.blockReason === BlockedReason.PROHIBITED_CONTENT ||
+    candidate?.finishReason === FinishReason.PROHIBITED_CONTENT
+  ) {
+    throw new AiServiceError(MATURE_CONTENT_ERROR_MESSAGE, {
+      statusCode: 422,
+      isFallbackEligible: false,
+      code: 'MATURE_CONTENT_BLOCKED',
+    });
+  }
+
+  return text;
+}
 
 const DEPRECATED_GEMINI_MODELS = new Set([
   'gemini-1.5-flash',
@@ -77,6 +159,29 @@ const DEPRECATED_GROQ_MODELS = new Set([
   'mixtral-8x7b-32768',
   'gemma2-9b-it',
 ]);
+
+const DEPRECATED_OPENROUTER_MODELS = new Set([
+  'openai/gpt-oss-120b:free',
+  'openai/gpt-oss-20b:free',
+  'meta-llama/llama-3.3-70b-instruct:free',
+  'deepseek/deepseek-chat-v3-0324:free',
+  'deepseek/deepseek-r1:free',
+  'qwen/qwq-32b:free',
+]);
+
+export function sanitizeApiKey(raw?: string): string {
+  let cleaned = (raw || '').trim();
+  while (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")) ||
+      (cleaned.startsWith('`') && cleaned.endsWith('`')))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
+  return cleaned;
+}
 
 export function normalizeGeminiModel(rawModel?: string): string {
   const trimmed = (rawModel || '').trim().replace(/^models\//i, '');
@@ -172,6 +277,9 @@ export function normalizeOpenRouterModel(rawModel?: string): string {
   const trimmed = (rawModel || '').trim();
   if (!trimmed || parseValidHttpBaseUrl(trimmed) !== null) {
     return DEFAULT_OPENROUTER_MODEL;
+  }
+  if (DEPRECATED_OPENROUTER_MODELS.has(trimmed.toLowerCase())) {
+    return FREE_OPENROUTER_MODEL;
   }
   return trimmed;
 }
@@ -280,20 +388,20 @@ export function readServerAiConfig(env: NodeJS.ProcessEnv = process.env): Server
     }
   }
 
-  const tavilyApiKey = (env.TAVILY_API_KEY || '').trim();
+  const tavilyApiKey = sanitizeApiKey(env.TAVILY_API_KEY);
   const rawAppUrl = (env.APP_URL || '').trim();
 
   return {
-    geminiApiKey: (env.GEMINI_API_KEY || '').trim(),
+    geminiApiKey: sanitizeApiKey(env.GEMINI_API_KEY),
     geminiModel: normalizeGeminiModel(env.GEMINI_MODEL),
-    groqApiKey: (env.GROQ_API_KEY || '').trim(),
+    groqApiKey: sanitizeApiKey(env.GROQ_API_KEY),
     groqModel: normalizeGroqModel(rawGroqModel),
     groqBaseUrl: normalizeGroqBaseUrl(rawGroqBaseUrl),
-    nvidiaApiKey: (env.NVIDIA_API_KEY || '').trim(),
+    nvidiaApiKey: sanitizeApiKey(env.NVIDIA_API_KEY),
     nvidiaModel: normalizeNvidiaModel(rawNvidiaModel),
     nvidiaBaseUrl: normalizeNvidiaBaseUrl(rawNvidiaBaseUrl),
     tavilyApiKey,
-    openrouterApiKey: (env.OPENROUTER_API_KEY || '').trim(),
+    openrouterApiKey: sanitizeApiKey(env.OPENROUTER_API_KEY),
     openrouterModel: normalizeOpenRouterModel(rawOrModel),
     openrouterBaseUrl: normalizeOpenRouterBaseUrl(rawOrBaseUrl),
     appUrl: rawAppUrl && rawAppUrl !== 'MY_APP_URL' ? rawAppUrl : undefined,
@@ -414,6 +522,11 @@ function isThinkingConfigUnsupportedError(err: unknown): boolean {
   return /thinkingConfig|thinking_level|thinkingLevel|thinking_budget|thinkingBudget|thinking is not supported/i.test(msg);
 }
 
+function isSafetySettingsUnsupportedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /safetySettings|safety_settings|harmCategory|harm_category|HARM_CATEGORY_/i.test(msg);
+}
+
 const GEMINI_REQUEST_TIMEOUT_MS = 25_000;
 
 const defaultGeminiGenerateFn: GeminiGenerateFn = async (model, params, config) => {
@@ -428,32 +541,49 @@ const defaultGeminiGenerateFn: GeminiGenerateFn = async (model, params, config) 
       ? { thinkingLevel: ThinkingLevel.MINIMAL }
       : { thinkingLevel: ThinkingLevel.LOW };
 
-  try {
-    const response = await ai.models.generateContent({
+  const callGemini = async (opts: { includeThinking: boolean; includeSafety: boolean }) =>
+    ai.models.generateContent({
       model,
       contents,
       config: {
         systemInstruction: params.systemPrompt,
-        thinkingConfig,
+        ...(opts.includeThinking ? { thinkingConfig } : {}),
+        ...(opts.includeSafety ? { safetySettings: DEFAULT_GEMINI_SAFETY_SETTINGS } : {}),
         abortSignal: AbortSignal.timeout(GEMINI_REQUEST_TIMEOUT_MS),
         ...(params.jsonMode ? { responseMimeType: 'application/json' } : {}),
       },
     });
-    return response.text;
+
+  let includeThinking = true;
+  let includeSafety = true;
+
+  try {
+    const response = await callGemini({ includeThinking, includeSafety });
+    return extractGeminiResponseTextOrThrow(response);
   } catch (err) {
-    if (!isThinkingConfigUnsupportedError(err)) {
+    if (err instanceof AiServiceError) throw err;
+    const unsupportedThinking = isThinkingConfigUnsupportedError(err);
+    const unsupportedSafety = isSafetySettingsUnsupportedError(err);
+    if (!unsupportedThinking && !unsupportedSafety) {
       throw err;
     }
-    const response = await ai.models.generateContent({
-      model,
-      contents,
-      config: {
-        systemInstruction: params.systemPrompt,
-        abortSignal: AbortSignal.timeout(GEMINI_REQUEST_TIMEOUT_MS),
-        ...(params.jsonMode ? { responseMimeType: 'application/json' } : {}),
-      },
-    });
-    return response.text;
+    if (unsupportedThinking) includeThinking = false;
+    if (unsupportedSafety) includeSafety = false;
+    try {
+      const response = await callGemini({ includeThinking, includeSafety });
+      return extractGeminiResponseTextOrThrow(response);
+    } catch (retryErr) {
+      if (retryErr instanceof AiServiceError) throw retryErr;
+      if (includeSafety && isSafetySettingsUnsupportedError(retryErr)) {
+        const response = await callGemini({ includeThinking, includeSafety: false });
+        return extractGeminiResponseTextOrThrow(response);
+      }
+      if (includeThinking && isThinkingConfigUnsupportedError(retryErr)) {
+        const response = await callGemini({ includeThinking: false, includeSafety });
+        return extractGeminiResponseTextOrThrow(response);
+      }
+      throw retryErr;
+    }
   }
 };
 
@@ -520,6 +650,20 @@ export function createGeminiCaller(
         }
       }
 
+      const isInvalidApiKey =
+        status === 401 ||
+        status === 403 ||
+        /API_KEY_INVALID|invalid api key|api key not valid|permission_denied/i.test(rawMsg);
+
+      if (isInvalidApiKey) {
+        console.warn('[Threadwise] Gemini API key rejected:', status ?? 'unknown', rawMsg.slice(0, 200));
+        throw new AiServiceError('Gemini API key was rejected. Check GEMINI_API_KEY.', {
+          statusCode: 502,
+          isFallbackEligible: true,
+          code: 'INVALID_API_KEY',
+        });
+      }
+
       console.warn('[Threadwise] Gemini provider error:', status ?? 'unknown', rawMsg.slice(0, 260));
 
       if (status === 429 || isQuotaOrTransientMessage(rawMsg)) {
@@ -531,7 +675,7 @@ export function createGeminiCaller(
       }
       if (status === 503 || (status !== undefined && status >= 500)) {
         throw new AiServiceError(
-          'Both providers are unavailable right now. Wait a minute and try again.',
+          'Gemini is temporarily unavailable right now. Wait a minute and try again.',
           {
             statusCode: 503,
             isFallbackEligible: true,
@@ -539,7 +683,7 @@ export function createGeminiCaller(
         );
       }
       throw new AiServiceError(
-        'Both providers are unavailable right now. Wait a minute and try again.',
+        'Gemini is temporarily unavailable right now. Wait a minute and try again.',
         {
           statusCode: 502,
           isFallbackEligible: true,
@@ -927,11 +1071,19 @@ export function createNvidiaCaller(
         isFallbackEligible: true,
       });
     }
+    if (lastStatus === 401 || lastStatus === 403) {
+      console.warn('[Threadwise] NVIDIA API key rejected:', lastReason);
+      throw new AiServiceError('NVIDIA API key was rejected. Check NVIDIA_API_KEY.', {
+        statusCode: 502,
+        isFallbackEligible: true,
+        code: 'INVALID_API_KEY',
+      });
+    }
     console.warn('[Threadwise] NVIDIA provider unavailable:', lastReason);
     throw new AiServiceError(
-      'Both providers are unavailable right now. Wait a minute and try again.',
+      'NVIDIA is temporarily unavailable right now. Wait a minute and try again.',
       {
-        statusCode: lastStatus && lastStatus >= 500 ? 503 : lastStatus === 401 || lastStatus === 403 ? 502 : 503,
+        statusCode: lastStatus && lastStatus >= 500 ? 503 : 502,
         isFallbackEligible: true,
       },
     );
@@ -1096,6 +1248,14 @@ export function createGroqCaller(
         isRateLimit: true,
       });
     }
+    if (lastStatus === 401 || lastStatus === 403) {
+      console.warn('[Threadwise] Groq API key rejected:', lastReason);
+      throw new AiServiceError('Groq API key was rejected. Check GROQ_API_KEY.', {
+        statusCode: 502,
+        isFallbackEligible: true,
+        code: 'INVALID_API_KEY',
+      });
+    }
     console.warn('[Threadwise] Groq provider unavailable:', lastReason);
     throw new AiServiceError(
       'Groq is temporarily unavailable right now. Wait a minute and try again.',
@@ -1250,39 +1410,70 @@ async function callOpenRouterRaw(
     }
   }
 
-  // Fallback from custom model slug to openrouter/auto on invalid/unavailable model
-  if (
-    !response.ok &&
-    usedModel !== DEFAULT_OPENROUTER_MODEL &&
-    (response.status === 400 ||
-      response.status === 404 ||
-      response.status === 410 ||
-      response.status === 502 ||
-      response.status === 503 ||
-      response.status === 504)
-  ) {
-    const modelErr = await response.text().catch(() => '');
-    console.warn(
-      `[Threadwise] OpenRouter model "${usedModel}" returned ${response.status}, retrying ${DEFAULT_OPENROUTER_MODEL}:`,
-      modelErr.slice(0, 180),
-    );
-    usedModel = DEFAULT_OPENROUTER_MODEL;
-    try {
-      response = await sendRequest(DEFAULT_OPENROUTER_MODEL, usedWeb);
-    } catch (retryErr) {
+  // Fallback on invalid/unavailable/paid-only OpenRouter model slugs -> prefer openrouter/free for free tiers
+  const shouldFallbackToFreeRouter = (
+    status: number,
+    model: string,
+    errBody: string,
+  ): boolean => {
+    if (model === FREE_OPENROUTER_MODEL) return false;
+    if (status === 402) return true;
+    if (/more credits|afford|unavailable for free|no endpoints found/i.test(errBody)) {
+      return true;
+    }
+    if (model !== DEFAULT_OPENROUTER_MODEL) {
+      return (
+        status === 400 ||
+        status === 404 ||
+        status === 410 ||
+        status === 502 ||
+        status === 503 ||
+        status === 504
+      );
+    }
+    return status === 404 || status === 410;
+  };
+
+  if (!response.ok && response.status !== 401 && response.status !== 403) {
+    const clonedBody = await response.clone().text().catch(() => '');
+    if (shouldFallbackToFreeRouter(response.status, usedModel, clonedBody)) {
+      const nextModel =
+        usedModel.endsWith(':free') ||
+        response.status === 402 ||
+        /unavailable for free|more credits|afford/i.test(clonedBody) ||
+        usedModel === DEFAULT_OPENROUTER_MODEL
+          ? FREE_OPENROUTER_MODEL
+          : DEFAULT_OPENROUTER_MODEL;
       console.warn(
-        '[Threadwise] OpenRouter auto-model retry error:',
-        retryErr instanceof Error ? retryErr.message : String(retryErr),
+        `[Threadwise] OpenRouter model "${usedModel}" returned ${response.status}, retrying ${nextModel}:`,
+        clonedBody.slice(0, 180),
       );
-      throw new AiServiceError(
-        'OpenRouter is temporarily unavailable right now. Wait a minute and try again.',
-        { statusCode: 503, isFallbackEligible: true },
-      );
+      usedModel = nextModel;
+      try {
+        response = await sendRequest(nextModel, usedWeb);
+      } catch (retryErr) {
+        console.warn(
+          '[Threadwise] OpenRouter fallback model retry error:',
+          retryErr instanceof Error ? retryErr.message : String(retryErr),
+        );
+        throw new AiServiceError(
+          'OpenRouter is temporarily unavailable right now. Wait a minute and try again.',
+          { statusCode: 503, isFallbackEligible: true },
+        );
+      }
     }
   }
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
+    if (response.status === 401 || response.status === 403) {
+      console.warn('[Threadwise] OpenRouter API key rejected:', response.status, errText.slice(0, 200));
+      throw new AiServiceError('OpenRouter API key was rejected. Check OPENROUTER_API_KEY.', {
+        statusCode: 502,
+        isFallbackEligible: true,
+        code: 'INVALID_API_KEY',
+      });
+    }
     console.warn('[Threadwise] OpenRouter HTTP error:', response.status, errText.slice(0, 260));
     if (response.status === 429 || isQuotaOrTransientMessage(errText)) {
       throw new AiServiceError('Rate limit reached. Wait a minute and try again.', {
@@ -1458,6 +1649,7 @@ export function createServerModelCaller(deps?: {
     }
 
     let lastErr: unknown = null;
+    const providerErrors: unknown[] = [];
     for (let i = 0; i < activeChain.length; i += 1) {
       const provider = activeChain[i];
       const hasNext = i < activeChain.length - 1;
@@ -1465,6 +1657,7 @@ export function createServerModelCaller(deps?: {
         return await invokeProvider(provider, params);
       } catch (err) {
         lastErr = err;
+        providerErrors.push(err);
         if (!hasNext) {
           if (activeChain.length === 1) {
             if (err instanceof AiServiceError) {
@@ -1482,6 +1675,19 @@ export function createServerModelCaller(deps?: {
               err instanceof Error ? err.message : String(err),
             );
           }
+
+          const allAuthRejected =
+            providerErrors.length > 0 &&
+            providerErrors.every(
+              (e) => e instanceof AiServiceError && e.code === 'INVALID_API_KEY',
+            );
+          if (allAuthRejected) {
+            throw new AiServiceError(
+              'The configured server AI API keys were rejected (401/403). Update your API keys in server environment settings and try again.',
+              { statusCode: 502, code: 'INVALID_API_KEY' },
+            );
+          }
+
           throw new AiServiceError(
             'Both providers are unavailable right now. Wait a minute and try again.',
             { statusCode: 503 },
@@ -1511,10 +1717,14 @@ const summaryResultCache = new Map<
   { value: { summary: ThreadSummary; provider: ActualProvider }; expiresAt: number }
 >();
 
-function buildSummaryCacheKey(sourceText: string, options: SummaryOptions): string {
+function buildSummaryCacheKey(
+  sourceText: string,
+  options: SummaryOptions,
+  matureMode: boolean = false,
+): string {
   return crypto
     .createHash('sha256')
-    .update(JSON.stringify({ sourceText, options }))
+    .update(JSON.stringify({ sourceText, options, matureMode }))
     .digest('hex');
 }
 
@@ -1676,18 +1886,30 @@ Return ONLY the translated JSON object.`;
 export async function summarizeThreadServer(params: {
   sourceText: string;
   options: SummaryOptions;
+  matureMode?: boolean;
   config?: ServerAiConfig;
   geminiCaller?: GeminiCallerFn;
   groqCaller?: GroqCallerFn;
   openrouterCaller?: OpenRouterCallerFn;
   nvidiaCaller?: NvidiaCallerFn;
 }): Promise<{ summary: ThreadSummary; provider: ActualProvider }> {
+  const matureMode = Boolean(params.matureMode);
+  if (!matureMode && isExplicitMatureContent(`${params.sourceText}\n${params.options.focus ?? ''}`)) {
+    throw new AiServiceError(MATURE_CONTENT_ERROR_MESSAGE, {
+      statusCode: 422,
+      isFallbackEligible: false,
+      code: 'MATURE_CONTENT_BLOCKED',
+    });
+  }
+
   const useCache =
     !params.geminiCaller &&
     !params.groqCaller &&
     !params.openrouterCaller &&
     !params.nvidiaCaller;
-  const cacheKey = useCache ? buildSummaryCacheKey(params.sourceText, params.options) : '';
+  const cacheKey = useCache
+    ? buildSummaryCacheKey(params.sourceText, params.options, matureMode)
+    : '';
 
   if (useCache) {
     const cached = summaryResultCache.get(cacheKey);
@@ -1699,13 +1921,45 @@ export async function summarizeThreadServer(params: {
     }
   }
 
-  const callModel = createServerModelCaller({
+  const primaryCaller = createServerModelCaller({
     config: params.config,
     geminiCaller: params.geminiCaller,
     groqCaller: params.groqCaller,
     openrouterCaller: params.openrouterCaller,
     nvidiaCaller: params.nvidiaCaller,
   });
+
+  const resolvedConfig = params.config ?? readServerAiConfig();
+  const hasSecondaryProvider = Boolean(
+    (resolvedConfig.groqApiKey || '').trim() ||
+      (resolvedConfig.openrouterApiKey || '').trim() ||
+      (resolvedConfig.nvidiaApiKey || '').trim(),
+  );
+  const secondaryCaller = hasSecondaryProvider
+    ? createServerModelCaller({
+        config: { ...resolvedConfig, geminiApiKey: '' },
+        geminiCaller: params.geminiCaller,
+        groqCaller: params.groqCaller,
+        openrouterCaller: params.openrouterCaller,
+        nvidiaCaller: params.nvidiaCaller,
+      })
+    : null;
+
+  const callModel = async (callParams: ServerCallParams): Promise<ServerCallResult> => {
+    try {
+      return await primaryCaller(callParams);
+    } catch (err) {
+      if (
+        matureMode &&
+        secondaryCaller &&
+        err instanceof AiServiceError &&
+        err.code === 'MATURE_CONTENT_BLOCKED'
+      ) {
+        return secondaryCaller(callParams);
+      }
+      throw err;
+    }
+  };
 
   const preferStrongModel = params.options.language !== 'English';
   const systemPrompt = buildSummarySystemPrompt(params.options);
@@ -1716,7 +1970,22 @@ export async function summarizeThreadServer(params: {
     },
   ];
 
-  const storeResult = (res: { summary: ThreadSummary; provider: ActualProvider }) => {
+  const storeResult = (
+    rawSummary: ReturnType<typeof parseRawSummaryJson>,
+    provider: ActualProvider,
+  ) => {
+    const finalized = finalizeSummary(rawSummary, params.sourceText);
+    if (
+      !matureMode &&
+      (finalized.content_note === 'mature' || finalized.content_note === 'disturbing')
+    ) {
+      throw new AiServiceError(MATURE_CONTENT_ERROR_MESSAGE, {
+        statusCode: 422,
+        isFallbackEligible: false,
+        code: 'MATURE_CONTENT_BLOCKED',
+      });
+    }
+    const res = { summary: finalized, provider };
     if (useCache) {
       if (summaryResultCache.size >= SUMMARY_CACHE_MAX_ENTRIES) {
         const oldest = summaryResultCache.keys().next().value;
@@ -1794,10 +2063,7 @@ export async function summarizeThreadServer(params: {
       });
       const retriedRaw = parseRawSummaryJson(langRetry.text);
       if (hasTargetScriptCoverage(retriedRaw, params.options.language)) {
-        return storeResult({
-          summary: finalizeSummary(retriedRaw, params.sourceText),
-          provider: langRetry.provider,
-        });
+        return storeResult(retriedRaw, langRetry.provider);
       }
     } catch {
       // Proceed to separate translation fallback
@@ -1810,29 +2076,20 @@ export async function summarizeThreadServer(params: {
       callModel,
     });
     if (translated) {
-      return storeResult({
-        summary: finalizeSummary(translated.raw, params.sourceText),
-        provider: translated.provider,
-      });
+      return storeResult(translated.raw, translated.provider);
     }
 
     // 3. Final graceful fallback: keep English summary with clear note
-    return storeResult({
-      summary: finalizeSummary(
-        {
-          ...parsedRaw,
-          language_fallback_note: formatLanguageFallbackNote(params.options.language),
-        },
-        params.sourceText,
-      ),
-      provider: parsedProvider,
-    });
+    return storeResult(
+      {
+        ...parsedRaw,
+        language_fallback_note: formatLanguageFallbackNote(params.options.language),
+      },
+      parsedProvider,
+    );
   }
 
-  return storeResult({
-    summary: finalizeSummary(parsedRaw, params.sourceText),
-    provider: parsedProvider,
-  });
+  return storeResult(parsedRaw, parsedProvider);
 }
 
 export async function askFollowUpServer(params: {
@@ -1840,13 +2097,23 @@ export async function askFollowUpServer(params: {
   question: string;
   history: Array<Pick<FollowUpTurn, 'question' | 'answer'>>;
   language: SummaryLanguage;
+  matureMode?: boolean;
   config?: ServerAiConfig;
   geminiCaller?: GeminiCallerFn;
   groqCaller?: GroqCallerFn;
   openrouterCaller?: OpenRouterCallerFn;
   nvidiaCaller?: NvidiaCallerFn;
 }): Promise<{ answer: string; provider: ActualProvider }> {
-  const callModel = createServerModelCaller({
+  const matureMode = Boolean(params.matureMode);
+  if (!matureMode && isExplicitMatureContent(`${params.sourceText}\n${params.question}`)) {
+    throw new AiServiceError(MATURE_CONTENT_ERROR_MESSAGE, {
+      statusCode: 422,
+      isFallbackEligible: false,
+      code: 'MATURE_CONTENT_BLOCKED',
+    });
+  }
+
+  const primaryCaller = createServerModelCaller({
     config: params.config,
     geminiCaller: params.geminiCaller,
     groqCaller: params.groqCaller,
@@ -1854,11 +2121,44 @@ export async function askFollowUpServer(params: {
     nvidiaCaller: params.nvidiaCaller,
   });
 
+  const resolvedConfig = params.config ?? readServerAiConfig();
+  const hasSecondaryProvider = Boolean(
+    (resolvedConfig.groqApiKey || '').trim() ||
+      (resolvedConfig.openrouterApiKey || '').trim() ||
+      (resolvedConfig.nvidiaApiKey || '').trim(),
+  );
+  const secondaryCaller = hasSecondaryProvider
+    ? createServerModelCaller({
+        config: { ...resolvedConfig, geminiApiKey: '' },
+        geminiCaller: params.geminiCaller,
+        groqCaller: params.groqCaller,
+        openrouterCaller: params.openrouterCaller,
+        nvidiaCaller: params.nvidiaCaller,
+      })
+    : null;
+
+  const callModel = async (callParams: ServerCallParams): Promise<ServerCallResult> => {
+    try {
+      return await primaryCaller(callParams);
+    } catch (err) {
+      if (
+        matureMode &&
+        secondaryCaller &&
+        err instanceof AiServiceError &&
+        err.code === 'MATURE_CONTENT_BLOCKED'
+      ) {
+        return secondaryCaller(callParams);
+      }
+      throw err;
+    }
+  };
+
   const missingReply = LOCALIZED_LABELS[params.language].threadDoesNotSay;
   const followUpLangRule = `Write every human-readable string in your reply in ${params.language}, even if the thread is in English. Keep product, brand and place names as written in the thread. If the pasted thread text does not contain the answer, reply with exactly: "${missingReply}"`;
 
   const systemPrompt = `Answer follow-up questions about an online discussion thread using ONLY what is written in the thread text provided by the user.
 Never invent facts, names, numbers, or external knowledge.
+Summarize and answer normal discussions objectively even when commenters use casual slang, profanity, relationship talk, or heated debate. Only refuse if the thread contains genuinely explicit 18+ pornographic or sexually explicit adult material.
 ${followUpLangRule}
 Respond in plain text only (no HTML, no code blocks).`;
 
@@ -1984,14 +2284,30 @@ const defaultGroundedSearchFn: GroundedSearchFn = async (
   config,
 ) => {
   const ai = getGeminiClient(config.geminiApiKey);
-  const response = await ai.models.generateContent({
-    model,
-    contents: userPrompt,
-    config: {
-      systemInstruction: systemPrompt,
-      tools: [{ googleSearch: {} }],
-    },
-  });
+  let response: GenerateContentResponse;
+  try {
+    response = await ai.models.generateContent({
+      model,
+      contents: userPrompt,
+      config: {
+        systemInstruction: systemPrompt,
+        safetySettings: DEFAULT_GEMINI_SAFETY_SETTINGS,
+        tools: [{ googleSearch: {} }],
+      },
+    });
+  } catch (err) {
+    if (!isSafetySettingsUnsupportedError(err)) {
+      throw err;
+    }
+    response = await ai.models.generateContent({
+      model,
+      contents: userPrompt,
+      config: {
+        systemInstruction: systemPrompt,
+        tools: [{ googleSearch: {} }],
+      },
+    });
+  }
 
   const candidate = response.candidates?.[0] as
     | {
@@ -2004,8 +2320,9 @@ const defaultGroundedSearchFn: GroundedSearchFn = async (
     | undefined;
 
   const meta = candidate?.groundingMetadata;
+  const safeText = extractGeminiResponseTextOrThrow(response);
   return {
-    text: (response.text ?? '').trim(),
+    text: (safeText ?? '').trim(),
     chunks: Array.isArray(meta?.groundingChunks) ? meta.groundingChunks : [],
     supports: Array.isArray(meta?.groundingSupports) ? meta.groundingSupports : [],
     webSearchQueries: Array.isArray(meta?.webSearchQueries)
@@ -2504,6 +2821,13 @@ export async function webSearchServer(params: {
 }): Promise<WebSearchResponse> {
   const startedAt = Date.now();
   const query = params.query.trim().slice(0, 300);
+  if (isExplicitMatureContent(query)) {
+    throw new AiServiceError(MATURE_CONTENT_ERROR_MESSAGE, {
+      statusCode: 422,
+      isFallbackEligible: false,
+      code: 'MATURE_CONTENT_BLOCKED',
+    });
+  }
   const scope: SearchScope = params.scope ?? 'all';
   const timeRange: SearchTimeRange = params.timeRange ?? 'any';
   const language: SummaryLanguage = params.language ?? 'English';
@@ -2717,6 +3041,9 @@ Return 6 to 8 high-signal items in "results" whenever available.`;
       provider = 'Gemini';
       grounded = rawChunks.length > 0 || searchQueriesUsed.length > 0;
     } catch (err) {
+      if (err instanceof AiServiceError && !err.isFallbackEligible) {
+        throw err;
+      }
       const status = classifyStatusFromError(err);
       const msg = err instanceof Error ? err.message : String(err);
       if (isModelNotFoundError(status, msg) && primaryModel !== DEFAULT_GEMINI_MODEL) {
@@ -2729,6 +3056,9 @@ Return 6 to 8 high-signal items in "results" whenever available.`;
           provider = 'Gemini';
           grounded = rawChunks.length > 0 || searchQueriesUsed.length > 0;
         } catch (retryErr) {
+          if (retryErr instanceof AiServiceError && !retryErr.isFallbackEligible) {
+            throw retryErr;
+          }
           geminiError = retryErr;
         }
       } else {

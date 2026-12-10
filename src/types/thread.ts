@@ -11,6 +11,17 @@ export type SearchTimeRange = 'any' | 'day' | 'week' | 'month' | 'year';
 
 export type ThreadType = 'question' | 'discussion' | 'recommendations' | 'news' | 'rant';
 export type Sentiment = 'positive' | 'mixed' | 'negative';
+export type ContentNote = 'none' | 'mature' | 'disturbing';
+
+export type LinkRouteKind = 'reddit' | 'hackernews' | 'generic';
+export type LinkFetchStep = 'classify' | 'dns' | 'fetch' | 'extract' | 'archive' | 'tavily';
+
+export interface LinkDiagnostics {
+  route: LinkRouteKind;
+  step: LinkFetchStep;
+  status?: number;
+  durationMs: number;
+}
 
 export interface DisagreementItem {
   topic: string;
@@ -80,6 +91,7 @@ export interface RawThreadSummary {
   highlighted_words?: string[];
   comparisons?: ComparisonRow[];
   language_fallback_note?: string;
+  content_note?: ContentNote;
 }
 
 export interface ThreadSummary {
@@ -101,6 +113,7 @@ export interface ThreadSummary {
   comparisons: ComparisonRow[];
   estimated_comments: number;
   language_fallback_note?: string;
+  content_note?: ContentNote;
 }
 
 export interface SummaryOptions {
@@ -125,6 +138,8 @@ export interface HistoryEntry {
   inputMode?: InputMode;
   sourceUrl?: string;
   sourceLabel?: string;
+  sourceNote?: string;
+  isMature?: boolean;
   images?: ThreadImage[];
   videos?: ThreadVideo[];
   pinned?: boolean;

@@ -1,7 +1,6 @@
 import type { KeyboardEvent } from 'react';
 import {
   AlertCircle,
-  Bookmark,
   Check,
   ChevronDown,
   ChevronUp,
@@ -12,13 +11,14 @@ import {
 } from 'lucide-react';
 import type {
   InputMode,
+  LinkDiagnostics,
   SummaryLanguage,
   SummaryLength,
   SummaryOptions,
 } from '../types/thread';
 import type { PrefetchResponse, SummarizeStage } from '../utils/apiClient';
 import { MAX_THREAD_CHARS, isSingleHttpUrl } from '../utils/threadParser';
-import { safeHttpUrl } from '../utils/links';
+import { formatLinkDiagnosticsLine, safeHttpUrl } from '../utils/links';
 import { RedditImportPanel } from './RedditImportPanel';
 
 interface ThreadInputProps {
@@ -35,10 +35,13 @@ interface ThreadInputProps {
   isPrefetchingLink?: boolean;
   error: string | null;
   errorCode: string | null;
+  errorDiagnostics?: LinkDiagnostics | null;
   browserImportTitle?: string | null;
   removedClutterLines?: number;
-  showRedditImportPanel?: boolean;
-  onToggleRedditImportPanel?: () => void;
+  matureMode?: boolean;
+  matureAutoNotice?: string | null;
+  onToggleMatureMode?: () => void;
+  onTurnOffMatureMode?: () => void;
   onChangeMode: (next: InputMode) => void;
   onChangeText: (raw: string) => void;
   onChangeLink: (raw: string) => void;
@@ -62,6 +65,17 @@ const LANGUAGE_OPTIONS: SummaryLanguage[] = [
   'Telugu',
 ];
 
+const LINK_ERROR_CODES = new Set([
+  'DNS_FAILED',
+  'SITE_REFUSED',
+  'LOGIN_OR_AGE_WALL',
+  'EMPTY_EXTRACTION',
+  'LINK_FETCH_FAILED',
+  'HN_FETCH_FAILED',
+  'REDDIT_SHARE_LINK',
+  'REDDIT_ARCHIVE_FAILED',
+]);
+
 export function ThreadInput({
   mode,
   textValue,
@@ -76,10 +90,13 @@ export function ThreadInput({
   isPrefetchingLink,
   error,
   errorCode,
+  errorDiagnostics = null,
   browserImportTitle = null,
   removedClutterLines = 0,
-  showRedditImportPanel = false,
-  onToggleRedditImportPanel,
+  matureMode = false,
+  matureAutoNotice = null,
+  onToggleMatureMode,
+  onTurnOffMatureMode,
   onChangeMode,
   onChangeText,
   onChangeLink,
@@ -127,6 +144,10 @@ export function ThreadInput({
           .split(/\r?\n/)
           .map((l) => l.trim())
           .find((l) => l.length > 0) || 'Pasted discussion';
+
+  const isLinkFailure = Boolean(
+    error && (mode === 'link' || (errorCode && LINK_ERROR_CODES.has(errorCode)) || errorDiagnostics),
+  );
 
   if (isCollapsed && hasActiveSummary && !error) {
     return (
@@ -278,21 +299,6 @@ export function ThreadInput({
             </>
           ) : (
             <div className="flex flex-wrap items-center gap-1.5">
-              {onToggleRedditImportPanel && (
-                <button
-                  type="button"
-                  aria-expanded={showRedditImportPanel}
-                  onClick={onToggleRedditImportPanel}
-                  className={`min-h-[38px] px-3 rounded-lg text-[13px] font-medium inline-flex items-center gap-1.5 transition-colors duration-150 whitespace-nowrap ${
-                    showRedditImportPanel
-                      ? 'bg-[#EEF2F5] dark:bg-[#1B222A] text-[#0F1419] dark:text-white'
-                      : 'text-[#4646D8] dark:text-[#9696FF] hover:bg-[#EEF2F5] dark:hover:bg-[#1B222A]'
-                  }`}
-                >
-                  <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Import from your browser</span>
-                </button>
-              )}
               {onFindThreadsInSearch && (
                 <button
                   type="button"
@@ -395,7 +401,7 @@ export function ThreadInput({
               value={linkValue}
               onChange={(e) => onChangeLink(e.target.value)}
               onKeyDown={handleLinkKeyDown}
-              placeholder="Paste a thread link, e.g. https://www.reddit.com/r/..."
+              placeholder="Paste a thread or article link, e.g. https://www.reddit.com/r/..."
               className="w-full min-h-[48px] pl-10 pr-24 rounded-xl text-[15px] border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#141416] text-[#0F1419] dark:text-[#F2F2F3] placeholder:text-[#65727D] dark:placeholder:text-[#8A8F98]"
             />
             {safeLinkHref && (
@@ -411,9 +417,9 @@ export function ThreadInput({
             )}
           </div>
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[13px]">
-            {isPrefetchingLink && !error && !showRedditImportPanel ? (
+            {isPrefetchingLink && !error ? (
               <span className="text-[#4B5563] dark:text-[#9BA6B2]">
-                Pre-loading link preview in background…
+                Checking link preview…
               </span>
             ) : linkPreview ? (
               <span className="inline-flex items-center gap-1.5 text-[#127A38] dark:text-[#4ADE80] font-medium tabular-nums">
@@ -429,18 +435,24 @@ export function ThreadInput({
               </span>
             ) : (
               <span className="text-[#4B5563] dark:text-[#9BA6B2]">
-                Fetches the post and discussion comments on the server (up to 40,000 characters).
+                Reads Reddit via a public archive, Hacker News via API, or normal web pages (up to 40,000 characters).
               </span>
             )}
           </div>
-          {(errorCode === 'REDDIT_IMPORT_NEEDED' || showRedditImportPanel) && (
-            <div className="mt-3">
-              <RedditImportPanel
-                threadUrl={safeLinkHref}
-                onSwitchToText={onSwitchToTextFromError}
-              />
-            </div>
-          )}
+
+          <details
+            data-testid="more-ways-to-import"
+            className="mt-2.5 rounded-xl border border-[#DCE2E7] dark:border-white/[0.08] bg-[#FFFFFF] dark:bg-[#141416] px-3.5 py-2.5"
+          >
+            <summary className="cursor-pointer select-none text-[13px] font-medium text-[#4646D8] dark:text-[#9696FF] hover:underline">
+              More ways to import
+            </summary>
+            <RedditImportPanel
+              compact
+              threadUrl={safeLinkHref}
+              onSwitchToText={onSwitchToTextFromError}
+            />
+          </details>
         </div>
       )}
 
@@ -529,75 +541,139 @@ export function ThreadInput({
         </div>
       </div>
 
-      {/* Quick focus interactive buttons */}
-      <div
-        role="group"
-        aria-label="Quick focus presets"
-        className="mt-3 flex flex-wrap items-center gap-1.5"
-      >
-        <span className="text-[13px] text-[#4B5563] dark:text-[#9BA6B2] mr-1">
-          Quick focus:
-        </span>
-        {['Pros & cons', 'Price & deals', 'Warnings only', 'Top picks'].map((preset) => {
-          const isSelected = options.focus.trim().toLowerCase() === preset.toLowerCase();
-          return (
-            <button
-              key={preset}
-              type="button"
-              aria-pressed={isSelected}
-              onClick={() =>
-                onChangeOptions({
-                  ...options,
-                  focus: isSelected ? '' : preset,
-                })
-              }
-              className={`min-h-[34px] px-3.5 rounded-full text-[13px] font-medium transition-colors duration-150 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5B5BF0] ${
-                isSelected
-                  ? 'bg-[#5B5BF0] text-white'
-                  : 'bg-[#F7F8FA] dark:bg-white/[0.04] border border-[#D4DBE2] dark:border-white/[0.1] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-white hover:border-[#5B5BF0]/45'
+      {/* Quick focus interactive buttons + Mature mode toggle */}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5">
+        <div
+          role="group"
+          aria-label="Quick focus presets"
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          <span className="text-[13px] text-[#4B5563] dark:text-[#9BA6B2] mr-1">
+            Quick focus:
+          </span>
+          {['Pros & cons', 'Price & deals', 'Warnings only', 'Top picks'].map((preset) => {
+            const isSelected = options.focus.trim().toLowerCase() === preset.toLowerCase();
+            return (
+              <button
+                key={preset}
+                type="button"
+                aria-pressed={isSelected}
+                onClick={() =>
+                  onChangeOptions({
+                    ...options,
+                    focus: isSelected ? '' : preset,
+                  })
+                }
+                className={`min-h-[34px] px-3.5 rounded-full text-[13px] font-medium transition-colors duration-150 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5B5BF0] ${
+                  isSelected
+                    ? 'bg-[#5B5BF0] text-white'
+                    : 'bg-[#F7F8FA] dark:bg-white/[0.04] border border-[#D4DBE2] dark:border-white/[0.1] text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-white hover:border-[#5B5BF0]/45'
+                }`}
+              >
+                {preset}
+              </button>
+            );
+          })}
+        </div>
+
+        {onToggleMatureMode && (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={Boolean(matureMode)}
+            data-testid="mature-mode-toggle"
+            onClick={onToggleMatureMode}
+            className="min-h-[34px] inline-flex items-center gap-2 text-[13px] font-medium text-[#374151] dark:text-[#CBD5DF] hover:text-[#0F1419] dark:hover:text-white cursor-pointer"
+          >
+            <span
+              aria-hidden="true"
+              className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border transition-colors duration-150 ${
+                matureMode
+                  ? 'bg-[#5B5BF0] border-[#5B5BF0]'
+                  : 'bg-[#DCE2E7] dark:bg-white/[0.14] border-transparent'
               }`}
             >
-              {preset}
-            </button>
-          );
-        })}
+              <span
+                className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-xs transform transition-transform duration-150 mt-[1px] ${
+                  matureMode ? 'translate-x-4 ml-[1px]' : 'translate-x-[1px]'
+                }`}
+              />
+            </span>
+            <span>Mature content (18+)</span>
+          </button>
+        )}
       </div>
+
+      {matureAutoNotice && (
+        <div
+          role="status"
+          data-testid="mature-auto-notice"
+          className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#F5B13D]/35 bg-[#F5B13D]/10 px-3 py-1.5 text-[12.5px] text-[#9A5200] dark:text-[#F5B13D]"
+        >
+          <span>{matureAutoNotice}</span>
+          {onTurnOffMatureMode && (
+            <button
+              type="button"
+              onClick={onTurnOffMatureMode}
+              className="font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
+            >
+              Turn off
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Error banner */}
       <div aria-live="polite" className="mt-3">
-        {error && errorCode !== 'REDDIT_IMPORT_NEEDED' && (
+        {error && (
           <div
             role="alert"
-            className="mb-3 rounded-xl border border-[#E11D48]/35 bg-[#E11D48]/8 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-[14px] text-[#8F152D] dark:text-[#FFD6DE]"
+            className="mb-3 rounded-xl border border-[#E11D48]/35 bg-[#E11D48]/8 px-4 py-3 space-y-2 text-[14px] text-[#8F152D] dark:text-[#FFD6DE]"
           >
-            <div className="flex items-start gap-2.5 min-w-0 flex-1">
-              <AlertCircle
-                aria-hidden="true"
-                className="w-4 h-4 text-[#BE123C] dark:text-[#FB7185] shrink-0 mt-0.5"
-              />
-              <span>{error}</span>
-            </div>
-            {(errorCode === 'LINK_FETCH_FAILED' || errorCode === 'HN_FETCH_FAILED') && (
-              <div className="flex items-center gap-2 shrink-0">
-                {safeLinkHref && errorCode === 'LINK_FETCH_FAILED' && (
-                  <a
-                    href={safeLinkHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="min-h-[34px] px-3 rounded-lg text-[13px] font-medium border border-[#E11D48]/30 text-[#8F152D] dark:text-[#FFD6DE] hover:underline inline-flex items-center gap-1 whitespace-nowrap"
-                  >
-                    <span>Open link</span>
-                    <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                  </a>
-                )}
-                <button
-                  type="button"
-                  onClick={onSwitchToTextFromError}
-                  className="min-h-[34px] px-3 rounded-lg text-[13px] font-semibold bg-[#0F1419] dark:bg-[#EFF3F6] text-white dark:text-[#0B0E11] hover:opacity-90 transition-opacity duration-150 whitespace-nowrap"
-                >
-                  Switch to Paste text
-                </button>
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertCircle
+                  aria-hidden="true"
+                  className="w-4 h-4 text-[#BE123C] dark:text-[#FB7185] shrink-0 mt-0.5"
+                />
+                <span>{error}</span>
               </div>
+              {isLinkFailure && (
+                <div className="flex items-center gap-2 shrink-0">
+                  {safeLinkHref && (
+                    <a
+                      href={safeLinkHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[34px] px-3 rounded-lg text-[13px] font-medium border border-[#E11D48]/30 text-[#8F152D] dark:text-[#FFD6DE] hover:underline inline-flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <span>Open link</span>
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onSwitchToTextFromError}
+                    className="min-h-[34px] px-3 rounded-lg text-[13px] font-semibold bg-[#0F1419] dark:bg-[#EFF3F6] text-white dark:text-[#0B0E11] hover:opacity-90 transition-opacity duration-150 whitespace-nowrap"
+                  >
+                    Paste text instead
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {errorDiagnostics && (
+              <details
+                data-testid="link-error-details"
+                className="pt-1 border-t border-[#E11D48]/20 text-[12.5px]"
+              >
+                <summary className="cursor-pointer select-none font-medium opacity-85 hover:opacity-100">
+                  Details
+                </summary>
+                <p className="mt-1.5 font-mono text-[12px] opacity-90">
+                  {formatLinkDiagnosticsLine(errorDiagnostics)}
+                </p>
+              </details>
             )}
           </div>
         )}

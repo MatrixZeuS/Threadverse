@@ -2,6 +2,9 @@ import type {
   ActualProvider,
   FollowUpTurn,
   InputMode,
+  LinkDiagnostics,
+  LinkFetchStep,
+  LinkRouteKind,
   SearchScope,
   SearchTimeRange,
   SummaryLanguage,
@@ -10,7 +13,7 @@ import type {
   ThreadSummary,
   ThreadVideo,
   WebSearchResponse,
-} from '../types/thread';
+} from '../types/thread.ts';
 
 function normalizeSafeErrorString(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -19,11 +22,56 @@ function normalizeSafeErrorString(value: unknown): string | null {
   return trimmed;
 }
 
+const VALID_ROUTES = new Set<LinkRouteKind>(['reddit', 'hackernews', 'generic']);
+const VALID_STEPS = new Set<LinkFetchStep>([
+  'classify',
+  'dns',
+  'fetch',
+  'extract',
+  'archive',
+  'tavily',
+]);
+
+export function extractLinkDiagnosticsFromPayload(
+  payload: unknown,
+): LinkDiagnostics | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const record = payload as Record<string, unknown>;
+  const route = VALID_ROUTES.has(record.route as LinkRouteKind)
+    ? (record.route as LinkRouteKind)
+    : undefined;
+  const step = VALID_STEPS.has(record.step as LinkFetchStep)
+    ? (record.step as LinkFetchStep)
+    : undefined;
+  if (!route || !step) return undefined;
+
+  const rawHttpStatus = record.httpStatus ?? record.status;
+  const status =
+    typeof rawHttpStatus === 'number' && Number.isFinite(rawHttpStatus) && rawHttpStatus > 0
+      ? rawHttpStatus
+      : undefined;
+  const durationMs =
+    typeof record.durationMs === 'number' && Number.isFinite(record.durationMs)
+      ? Math.max(0, Math.round(record.durationMs))
+      : 0;
+
+  return { route, step, status, durationMs };
+}
+
+export interface ExtractedErrorExtras {
+  diagnostics?: LinkDiagnostics;
+  holdId?: string;
+  source?: string;
+  title?: string;
+  sourceNote?: string;
+  isMatureTrigger?: boolean;
+}
+
 export function extractApiErrorInfo(
   payload: unknown,
   status: number,
   fallbackMessage?: string,
-): { message: string; code?: string } {
+): { message: string; code?: string } & ExtractedErrorExtras {
   const defaultMsg = fallbackMessage || `Request failed (${status}). Try again.`;
 
   const directString = normalizeSafeErrorString(payload);
@@ -37,11 +85,26 @@ export function extractApiErrorInfo(
 
   const record = payload as Record<string, unknown>;
   const topCode = normalizeSafeErrorString(record.code) ?? undefined;
+  const diagnostics = extractLinkDiagnosticsFromPayload(record);
+  const holdId = normalizeSafeErrorString(record.holdId) ?? undefined;
+  const source = normalizeSafeErrorString(record.source) ?? undefined;
+  const title = normalizeSafeErrorString(record.title) ?? undefined;
+  const sourceNote = normalizeSafeErrorString(record.source_note ?? record.sourceNote) ?? undefined;
+  const isMatureTrigger = record.isMatureTrigger === true ? true : undefined;
+
+  const extras: ExtractedErrorExtras = {
+    ...(diagnostics ? { diagnostics } : {}),
+    ...(holdId ? { holdId } : {}),
+    ...(source ? { source } : {}),
+    ...(title ? { title } : {}),
+    ...(sourceNote ? { sourceNote } : {}),
+    ...(isMatureTrigger ? { isMatureTrigger } : {}),
+  };
 
   const rawError = record.error;
   const errorStr = normalizeSafeErrorString(rawError);
   if (errorStr) {
-    return { message: errorStr, code: topCode };
+    return { message: errorStr, code: topCode, ...extras };
   }
 
   if (rawError && typeof rawError === 'object') {
@@ -58,15 +121,17 @@ export function extractApiErrorInfo(
           message:
             'The API endpoint could not be found (404). Make sure the server API routes are deployed.',
           code: nestedCode,
+          ...extras,
         };
       }
-      return { message: nestedMessage, code: nestedCode };
+      return { message: nestedMessage, code: nestedCode, ...extras };
     }
 
     if (nestedCode) {
       return {
         message: `Server error (${nestedCode}). Try again.`,
         code: nestedCode,
+        ...extras,
       };
     }
   }
@@ -74,30 +139,68 @@ export function extractApiErrorInfo(
   const topMessage =
     normalizeSafeErrorString(record.message) ?? normalizeSafeErrorString(record.detail);
   if (topMessage) {
-    return { message: topMessage, code: topCode };
+    return { message: topMessage, code: topCode, ...extras };
   }
 
-  return { message: defaultMsg, code: topCode };
+  return { message: defaultMsg, code: topCode, ...extras };
 }
 
 export class ApiClientError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly diagnostics?: LinkDiagnostics;
+  readonly holdId?: string;
+  readonly source?: string;
+  readonly title?: string;
+  readonly sourceNote?: string;
+  readonly isMatureTrigger?: boolean;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    extras?: ExtractedErrorExtras,
+  ) {
     const safeMessage =
       normalizeSafeErrorString(message) || `Request failed (${status}). Try again.`;
     super(safeMessage);
     this.name = 'ApiClientError';
     this.status = status;
     this.code = code;
+    this.diagnostics = extras?.diagnostics;
+    this.holdId = extras?.holdId;
+    this.source = extras?.source;
+    this.title = extras?.title;
+    this.sourceNote = extras?.sourceNote;
+    this.isMatureTrigger = extras?.isMatureTrigger;
   }
+}
+
+export interface FetchLinkResponse {
+  status: 'ok' | 'needs_mature';
+  holdId?: string;
+  text: string;
+  title: string;
+  source: string;
+  over18: boolean;
+  charCount?: number;
+  images: ThreadImage[];
+  videos: ThreadVideo[];
+  estimatedComments: number;
+  isNewThread?: boolean;
+  sourceNote?: string;
+  route: LinkRouteKind;
+  step: LinkFetchStep;
+  httpStatus?: number;
+  durationMs: number;
 }
 
 export interface SummarizeResponse {
   result: ThreadSummary;
   source_text: string;
   source_label: string;
+  source_note?: string;
+  is_mature?: boolean;
   images?: ThreadImage[];
   videos?: ThreadVideo[];
   provider: ActualProvider;
@@ -127,7 +230,7 @@ export async function parseErrorResponse(res: Response): Promise<ApiClientError>
       if (rawText.trim()) {
         const parsed = JSON.parse(rawText) as unknown;
         const info = extractApiErrorInfo(parsed, res.status);
-        return new ApiClientError(info.message, res.status, info.code);
+        return new ApiClientError(info.message, res.status, info.code, info);
       }
     } catch {
       // Fall through to status-based fallback below
@@ -160,16 +263,58 @@ export async function parseErrorResponse(res: Response): Promise<ApiClientError>
   return new ApiClientError(`Request failed (${res.status}). Try again.`, res.status);
 }
 
+export async function fetchLinkViaServer(
+  url: string,
+  matureMode: boolean = false,
+  signal?: AbortSignal,
+): Promise<FetchLinkResponse> {
+  const res = await fetch('/api/fetch-link', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({ url, matureMode }),
+  });
+
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    throw new ApiClientError(
+      'The server returned an unexpected response instead of link data. Check that the API routes are deployed.',
+      res.status || 502,
+    );
+  }
+
+  return (await res.json()) as FetchLinkResponse;
+}
+
+export async function discardHeldThreadViaServer(holdId: string): Promise<void> {
+  const clean = holdId.trim();
+  if (!clean) return;
+  try {
+    await fetch('/api/fetch-link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'discard', holdId: clean }),
+    });
+  } catch {
+    // Best-effort cleanup only
+  }
+}
+
 export async function prefetchLinkViaServer(
   url: string,
   signal?: AbortSignal,
+  matureMode: boolean = false,
 ): Promise<PrefetchResponse | null> {
   try {
     const res = await fetch('/api/prefetch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal,
-      body: JSON.stringify({ url }),
+      body: JSON.stringify({ url, matureMode }),
     });
     if (!res.ok) return null;
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -184,6 +329,13 @@ export async function summarizeViaServer(params: {
   mode: InputMode;
   input: string;
   options: SummaryOptions;
+  holdId?: string;
+  matureMode?: boolean;
+  sourceLabel?: string;
+  sourceNote?: string;
+  images?: ThreadImage[];
+  videos?: ThreadVideo[];
+  isMature?: boolean;
   onStage?: (stage: SummarizeStage) => void;
   onSource?: (source: PrefetchResponse) => void;
 }): Promise<SummarizeResponse> {
@@ -199,6 +351,13 @@ export async function summarizeViaServer(params: {
       length: params.options.length,
       language: params.options.language,
       focus: params.options.focus,
+      ...(params.holdId ? { holdId: params.holdId } : {}),
+      ...(params.matureMode !== undefined ? { matureMode: params.matureMode } : {}),
+      ...(params.sourceLabel ? { source_label: params.sourceLabel } : {}),
+      ...(params.sourceNote ? { source_note: params.sourceNote } : {}),
+      ...(params.images && params.images.length > 0 ? { images: params.images } : {}),
+      ...(params.videos && params.videos.length > 0 ? { videos: params.videos } : {}),
+      ...(params.isMature ? { is_mature: true } : {}),
     }),
   });
 
@@ -257,7 +416,7 @@ export async function summarizeViaServer(params: {
         status,
         'Unable to summarize the thread. Try again.',
       );
-      throw new ApiClientError(info.message, status, info.code);
+      throw new ApiClientError(info.message, status, info.code, info);
     }
   };
 
@@ -294,6 +453,7 @@ export async function askFollowUpViaServer(params: {
   question: string;
   history: FollowUpTurn[];
   language: SummaryLanguage;
+  matureMode?: boolean;
 }): Promise<AskResponse> {
   const res = await fetch('/api/ask', {
     method: 'POST',
@@ -306,6 +466,7 @@ export async function askFollowUpViaServer(params: {
         answer: turn.answer,
       })),
       language: params.language,
+      ...(params.matureMode !== undefined ? { matureMode: params.matureMode } : {}),
     }),
   });
 

@@ -1,3 +1,5 @@
+import type { LinkDiagnostics } from '../types/thread.ts';
+
 const URL_PATTERN = /\bhttps?:\/\/[^\s<>"'`)\]}]+/gi;
 const TRAILING_PUNCTUATION = /[.,;:!?]+$/;
 
@@ -242,3 +244,16 @@ export function getDomainMonogram(domain: string): string {
   if (!cleaned) return 'W';
   return cleaned.charAt(0).toUpperCase();
 }
+
+/**
+ * Formats safe route, step, status, and duration metadata for collapsed link failure details.
+ */
+export function formatLinkDiagnosticsLine(diag: LinkDiagnostics): string {
+  const parts = [`route: ${diag.route}`, `step: ${diag.step}`];
+  if (typeof diag.status === 'number' && Number.isFinite(diag.status) && diag.status > 0) {
+    parts.push(`status: ${diag.status}`);
+  }
+  parts.push(`${Math.max(0, Math.round(diag.durationMs))} ms`);
+  return parts.join(' · ');
+}
+

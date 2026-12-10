@@ -6,6 +6,7 @@ import type {
   FollowUpTurn,
   HistoryEntry,
   InputMode,
+  LinkDiagnostics,
   SearchHistoryItem,
   SearchScope,
   SearchTimeRange,
@@ -23,11 +24,15 @@ import {
   clearSearchHistory,
   deleteBookmarkItem,
   deleteHistoryEntry,
+  hasValidAdultConfirmation,
   loadBookmarks,
   loadHistory,
+  loadMatureModeEnabled,
   loadSearchHistory,
   loadTheme,
   removeSearchHistoryItem,
+  saveAdultConfirmation,
+  saveMatureModeEnabled,
   saveTheme,
   toggleBookmarkItem,
   updateHistoryEntry,
@@ -48,10 +53,12 @@ import {
 import {
   ApiClientError,
   askFollowUpViaServer,
-  prefetchLinkViaServer,
+  discardHeldThreadViaServer,
+  fetchLinkViaServer,
   searchWebViaServer,
   summarizeViaServer,
   type PrefetchResponse,
+  type SummarizeResponse,
   type SummarizeStage,
 } from './utils/apiClient';
 import { TopBar } from './components/TopBar';
@@ -63,6 +70,7 @@ import {
 } from './components/HistoryPanel';
 import { ThreadInput } from './components/ThreadInput';
 import { SummaryFeed } from './components/SummaryFeed';
+import { MatureConfirmModal } from './components/MatureConfirmModal';
 import type { ComponentType } from 'react';
 
 function lazyWithRetry<T extends ComponentType<any>>(
@@ -159,6 +167,8 @@ export default function App() {
   const [activeSourceText, setActiveSourceText] = useState('');
   const [activeSourceUrl, setActiveSourceUrl] = useState<string | null>(null);
   const [activeSourceLabel, setActiveSourceLabel] = useState<string | null>(null);
+  const [activeSourceNote, setActiveSourceNote] = useState<string | null>(null);
+  const [activeIsMature, setActiveIsMature] = useState(false);
   const [activeImages, setActiveImages] = useState<ThreadImage[]>([]);
   const [activeVideos, setActiveVideos] = useState<ThreadVideo[]>([]);
   const [checkedActions, setCheckedActions] = useState<number[]>([]);
@@ -170,14 +180,24 @@ export default function App() {
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [summarizeStage, setSummarizeStage] = useState<SummarizeStage | null>(null);
   const [streamedSource, setStreamedSource] = useState<PrefetchResponse | null>(null);
-  const [linkPreview, setLinkPreview] = useState<PrefetchResponse | null>(null);
-  const [isPrefetchingLink, setIsPrefetchingLink] = useState(false);
 
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [summaryErrorCode, setSummaryErrorCode] = useState<string | null>(null);
+  const [summaryErrorDiagnostics, setSummaryErrorDiagnostics] =
+    useState<LinkDiagnostics | null>(null);
   const [browserImportTitle, setBrowserImportTitle] = useState<string | null>(null);
   const [removedClutterLines, setRemovedClutterLines] = useState(0);
-  const [showRedditImportPanel, setShowRedditImportPanel] = useState(false);
+  const [matureMode, setMatureMode] = useState<boolean>(() => loadMatureModeEnabled());
+  const [matureAutoNotice, setMatureAutoNotice] = useState<string | null>(null);
+  const [isMaturePopupOpen, setIsMaturePopupOpen] = useState(false);
+  const [pendingHeldThread, setPendingHeldThread] = useState<{
+    holdId: string;
+    title: string;
+    source: string;
+    sourceNote?: string;
+    sourceUrl?: string;
+    mode: InputMode;
+  } | null>(null);
   const [isFollowUpLoading, setIsFollowUpLoading] = useState(false);
   const [followUpError, setFollowUpError] = useState<string | null>(null);
 
@@ -232,6 +252,8 @@ export default function App() {
         'https://www.reddit.com/r/BuyItForLife/comments/ergo200/best_ergonomic_office_chair_under_200/',
       );
       setActiveSourceLabel('r/BuyItForLife');
+      setActiveSourceNote(null);
+      setActiveIsMature(false);
       setActiveImages([]);
       setActiveVideos([]);
       setCurrentSummary(ERGO_CHAIR_SAMPLE_SUMMARY);
@@ -240,6 +262,7 @@ export default function App() {
       setIsInputCollapsed(true);
       setSummaryError(null);
       setSummaryErrorCode(null);
+      setSummaryErrorDiagnostics(null);
       return;
     }
 
@@ -247,6 +270,7 @@ export default function App() {
     setIsInputCollapsed(false);
     setSummaryError(null);
     setSummaryErrorCode(null);
+    setSummaryErrorDiagnostics(null);
     if (isSingleHttpUrl(payload.input)) {
       setInputMode('link');
       setLinkUrl(payload.input);
@@ -271,9 +295,9 @@ export default function App() {
     setActiveView('summarize');
     setInputMode('text');
     setIsInputCollapsed(false);
-    setShowRedditImportPanel(false);
     setSummaryError(null);
     setSummaryErrorCode(null);
+    setSummaryErrorDiagnostics(null);
 
     let imported = false;
     const handleMessage = (event: MessageEvent) => {
@@ -292,9 +316,9 @@ export default function App() {
       setWasTruncated(truncated);
       setBrowserImportTitle(parsed.title);
       setRemovedClutterLines(removedLines);
-      setShowRedditImportPanel(false);
       setSummaryError(null);
       setSummaryErrorCode(null);
+      setSummaryErrorDiagnostics(null);
 
       try {
         window.history.replaceState({}, '', '/app');
@@ -380,37 +404,6 @@ export default function App() {
       webSearchAbortRef.current?.abort();
     };
   }, []);
-
-  // Warm the server link cache in the background while the user adjusts options
-  useEffect(() => {
-    if (
-      activeView !== 'summarize' ||
-      inputMode !== 'link' ||
-      isInputCollapsed ||
-      showRedditImportPanel ||
-      Boolean(summaryErrorCode) ||
-      !isSingleHttpUrl(linkUrl)
-    ) {
-      setLinkPreview(null);
-      setIsPrefetchingLink(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    setIsPrefetchingLink(true);
-    const timer = window.setTimeout(async () => {
-      const preview = await prefetchLinkViaServer(linkUrl.trim(), controller.signal);
-      if (!controller.signal.aborted) {
-        setLinkPreview(preview);
-        setIsPrefetchingLink(false);
-      }
-    }, 350);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [activeView, inputMode, isInputCollapsed, linkUrl, showRedditImportPanel, summaryErrorCode]);
 
   // --- Web Search handlers ---
 
@@ -512,11 +505,96 @@ export default function App() {
 
   // --- Summarizer handlers ---
 
+  const applySummarySuccess = (params: {
+    response: SummarizeResponse;
+    resolvedMode: InputMode;
+    sourceUrl?: string;
+    sourceNoteOverride?: string | null;
+    forceIsMature?: boolean;
+  }) => {
+    const { response, resolvedMode, sourceUrl, sourceNoteOverride, forceIsMature } = params;
+    const resolvedImages =
+      response.images && response.images.length > 0
+        ? response.images
+        : extractImageUrlsFromText(response.source_text);
+    const resolvedVideos =
+      response.videos && response.videos.length > 0
+        ? response.videos
+        : extractVideoUrlsFromText(response.source_text);
+    const resolvedNote = response.source_note ?? sourceNoteOverride ?? null;
+    const resolvedMature = Boolean(
+      forceIsMature ||
+        response.is_mature ||
+        response.result.content_note === 'mature' ||
+        response.result.content_note === 'disturbing',
+    );
+
+    const entry: HistoryEntry = {
+      id: createId(),
+      title: response.result.title,
+      date: new Date().toISOString(),
+      input: response.source_text,
+      inputMode: resolvedMode,
+      sourceUrl: resolvedMode === 'link' ? sourceUrl : undefined,
+      sourceLabel: resolvedMode === 'link' ? response.source_label : undefined,
+      sourceNote: resolvedNote ?? undefined,
+      isMature: resolvedMature || undefined,
+      images: resolvedImages,
+      videos: resolvedVideos,
+      checkedActions: [],
+      notes: '',
+      result: response.result,
+      provider: response.provider,
+      options: { ...options },
+      followUps: [],
+    };
+
+    setHistory((prev) => addHistoryEntry(prev, entry));
+    setIsRestoredFromHistory(false);
+    setActiveHistoryId(entry.id);
+    setCurrentSummary(response.result);
+    setCurrentProvider(response.provider);
+    setActiveSourceText(response.source_text);
+    setActiveSourceUrl(resolvedMode === 'link' ? sourceUrl ?? null : null);
+    setActiveSourceLabel(resolvedMode === 'link' ? response.source_label : null);
+    setActiveSourceNote(resolvedNote);
+    setActiveIsMature(resolvedMature);
+    setActiveImages(resolvedImages);
+    setActiveVideos(resolvedVideos);
+    setCheckedActions([]);
+    setActiveNotes('');
+    setSelectedMention(null);
+    setFollowUps([]);
+    setIsInputCollapsed(true);
+  };
+
+  const handleToggleMatureMode = () => {
+    if (matureMode) {
+      setMatureMode(false);
+      saveMatureModeEnabled(false);
+      setMatureAutoNotice(null);
+      return;
+    }
+    if (hasValidAdultConfirmation()) {
+      setMatureMode(true);
+      saveMatureModeEnabled(true);
+      return;
+    }
+    setPendingHeldThread(null);
+    setIsMaturePopupOpen(true);
+  };
+
+  const handleTurnOffMatureMode = () => {
+    setMatureMode(false);
+    saveMatureModeEnabled(false);
+    setMatureAutoNotice(null);
+  };
+
   const handleModeChange = (nextMode: InputMode) => {
     setInputMode(nextMode);
-    setShowRedditImportPanel(false);
     setSummaryError(null);
     setSummaryErrorCode(null);
+    setSummaryErrorDiagnostics(null);
   };
 
   const handleTextChange = (raw: string) => {
@@ -528,6 +606,7 @@ export default function App() {
       if (summaryError) {
         setSummaryError(null);
         setSummaryErrorCode(null);
+        setSummaryErrorDiagnostics(null);
       }
       return;
     }
@@ -546,15 +625,16 @@ export default function App() {
     if (summaryError) {
       setSummaryError(null);
       setSummaryErrorCode(null);
+      setSummaryErrorDiagnostics(null);
     }
   };
 
   const handleLinkChange = (raw: string) => {
     setLinkUrl(raw);
-    setShowRedditImportPanel(false);
     if (summaryError) {
       setSummaryError(null);
       setSummaryErrorCode(null);
+      setSummaryErrorDiagnostics(null);
     }
   };
 
@@ -565,20 +645,20 @@ export default function App() {
     setWasTruncated(false);
     setBrowserImportTitle(null);
     setRemovedClutterLines(0);
-    setShowRedditImportPanel(false);
     setInputMode('link');
     setIsInputCollapsed(false);
     setSummaryError(null);
     setSummaryErrorCode(null);
+    setSummaryErrorDiagnostics(null);
     window.setTimeout(() => linkInputRef.current?.focus(), 0);
   };
 
   const handleSwitchToTextFromError = () => {
     setInputMode('text');
     setIsInputCollapsed(false);
-    setShowRedditImportPanel(false);
     setSummaryError(null);
     setSummaryErrorCode(null);
+    setSummaryErrorDiagnostics(null);
     window.setTimeout(() => textareaRef.current?.focus(), 0);
   };
 
@@ -592,12 +672,13 @@ export default function App() {
     setWasTruncated(false);
     setBrowserImportTitle(null);
     setRemovedClutterLines(0);
-    setShowRedditImportPanel(false);
     setCurrentSummary(null);
     setCurrentProvider(null);
     setActiveSourceText('');
     setActiveSourceUrl(null);
     setActiveSourceLabel(null);
+    setActiveSourceNote(null);
+    setActiveIsMature(false);
     setActiveImages([]);
     setActiveVideos([]);
     setCheckedActions([]);
@@ -606,9 +687,10 @@ export default function App() {
     setFollowUps([]);
     setSummaryError(null);
     setSummaryErrorCode(null);
+    setSummaryErrorDiagnostics(null);
     setFollowUpError(null);
     setStreamedSource(null);
-    setLinkPreview(null);
+    setMatureAutoNotice(null);
     window.setTimeout(() => {
       if (inputMode === 'link') {
         linkInputRef.current?.focus();
@@ -629,11 +711,86 @@ export default function App() {
     setWasTruncated(truncated);
     setBrowserImportTitle(null);
     setRemovedClutterLines(0);
-    setShowRedditImportPanel(false);
     setSummaryError(null);
     setSummaryErrorCode(null);
+    setSummaryErrorDiagnostics(null);
     if (!options.focus) {
       setOptions((prev) => ({ ...prev, focus: 'only things under ₹20,000' }));
+    }
+  };
+
+  const resumeHeldSummary = async (held: {
+    holdId: string;
+    title: string;
+    source: string;
+    sourceNote?: string;
+    sourceUrl?: string;
+    mode: InputMode;
+  }) => {
+    setIsSummarizing(true);
+    setSummarizeStage('summarizing');
+    setSummaryError(null);
+    setSummaryErrorCode(null);
+    setSummaryErrorDiagnostics(null);
+    setFollowUpError(null);
+
+    try {
+      const response = await summarizeViaServer({
+        mode: 'text',
+        input: '',
+        holdId: held.holdId,
+        matureMode: true,
+        options,
+        onStage: (stage) => setSummarizeStage(stage),
+        onSource: (source) => setStreamedSource(source),
+      });
+
+      applySummarySuccess({
+        response,
+        resolvedMode: held.mode,
+        sourceUrl: held.sourceUrl,
+        sourceNoteOverride: held.sourceNote,
+        forceIsMature: true,
+      });
+    } catch (err) {
+      setIsInputCollapsed(false);
+      if (err instanceof ApiClientError) {
+        setSummaryError(err.message);
+        setSummaryErrorCode(err.code ?? null);
+        setSummaryErrorDiagnostics(err.diagnostics ?? null);
+      } else {
+        setSummaryError(
+          err instanceof Error ? err.message : 'Unable to summarize the thread. Try again.',
+        );
+        setSummaryErrorCode(null);
+        setSummaryErrorDiagnostics(null);
+      }
+    } finally {
+      setIsSummarizing(false);
+      setSummarizeStage(null);
+    }
+  };
+
+  const handleConfirmMatureModal = () => {
+    saveAdultConfirmation();
+    saveMatureModeEnabled(true);
+    setMatureMode(true);
+    const held = pendingHeldThread;
+    setPendingHeldThread(null);
+    setIsMaturePopupOpen(false);
+    if (held) {
+      setMatureAutoNotice('Mature mode turned on for this thread');
+      void resumeHeldSummary(held);
+    }
+  };
+
+  const handleCancelMatureModal = () => {
+    const held = pendingHeldThread;
+    setPendingHeldThread(null);
+    setIsMaturePopupOpen(false);
+    if (held) {
+      void discardHeldThreadViaServer(held.holdId);
+      handleNewSummary();
     }
   };
 
@@ -649,12 +806,14 @@ export default function App() {
     if (resolvedMode === 'text' && !rawInput.trim()) {
       setSummaryError('Paste the thread text first.');
       setSummaryErrorCode(null);
+      setSummaryErrorDiagnostics(null);
       return;
     }
 
     if (resolvedMode === 'link' && !isSingleHttpUrl(rawInput)) {
       setSummaryError("That doesn't look like a valid link.");
       setSummaryErrorCode(null);
+      setSummaryErrorDiagnostics(null);
       return;
     }
 
@@ -672,78 +831,153 @@ export default function App() {
       }
     }
 
-    const matchedPreview =
-      resolvedMode === 'link' && overrideInput === undefined ? linkPreview : null;
-
-    setShowRedditImportPanel(false);
     setIsSummarizing(true);
-    setSummarizeStage(resolvedMode === 'link' && !matchedPreview ? 'fetching' : 'summarizing');
-    setStreamedSource(matchedPreview);
+    setSummarizeStage(resolvedMode === 'link' ? 'fetching' : 'summarizing');
+    setStreamedSource(null);
     setSummaryError(null);
     setSummaryErrorCode(null);
+    setSummaryErrorDiagnostics(null);
     setFollowUpError(null);
+    setMatureAutoNotice(null);
+
+    let effectiveMature = matureMode;
 
     try {
+      if (resolvedMode === 'link') {
+        const fetched = await fetchLinkViaServer(payloadInput, effectiveMature);
+
+        if (fetched.status === 'needs_mature' && fetched.holdId) {
+          if (hasValidAdultConfirmation()) {
+            effectiveMature = true;
+            setMatureMode(true);
+            saveMatureModeEnabled(true);
+            setMatureAutoNotice('Mature mode turned on for this thread');
+            setSummarizeStage('summarizing');
+            const response = await summarizeViaServer({
+              mode: 'text',
+              input: '',
+              holdId: fetched.holdId,
+              matureMode: true,
+              options,
+              onStage: (stage) => setSummarizeStage(stage),
+              onSource: (source) => setStreamedSource(source),
+            });
+            applySummarySuccess({
+              response,
+              resolvedMode: 'link',
+              sourceUrl: payloadInput,
+              sourceNoteOverride: fetched.sourceNote,
+              forceIsMature: true,
+            });
+            return;
+          }
+
+          setPendingHeldThread({
+            holdId: fetched.holdId,
+            title: fetched.title,
+            source: fetched.source,
+            sourceNote: fetched.sourceNote,
+            sourceUrl: payloadInput,
+            mode: 'link',
+          });
+          setIsMaturePopupOpen(true);
+          setIsSummarizing(false);
+          setSummarizeStage(null);
+          return;
+        }
+
+        setStreamedSource({
+          source_label: fetched.source,
+          char_count: fetched.charCount ?? fetched.text.length,
+          images: fetched.images,
+          videos: fetched.videos,
+          estimated_comments: fetched.estimatedComments,
+        });
+        setSummarizeStage('summarizing');
+
+        const response = await summarizeViaServer({
+          mode: 'text',
+          input: fetched.text,
+          options,
+          matureMode: effectiveMature,
+          sourceLabel: fetched.source,
+          sourceNote: fetched.sourceNote,
+          images: fetched.images,
+          videos: fetched.videos,
+          isMature: fetched.over18,
+          onStage: (stage) => setSummarizeStage(stage),
+          onSource: (source) => setStreamedSource(source),
+        });
+
+        applySummarySuccess({
+          response,
+          resolvedMode: 'link',
+          sourceUrl: payloadInput,
+          sourceNoteOverride: fetched.sourceNote,
+          forceIsMature: fetched.over18,
+        });
+        return;
+      }
+
       const response = await summarizeViaServer({
-        mode: resolvedMode,
+        mode: 'text',
         input: payloadInput,
         options,
+        matureMode: effectiveMature,
         onStage: (stage) => setSummarizeStage(stage),
         onSource: (source) => setStreamedSource(source),
       });
 
-      const resolvedImages =
-        response.images && response.images.length > 0
-          ? response.images
-          : extractImageUrlsFromText(response.source_text);
-      const resolvedVideos =
-        response.videos && response.videos.length > 0
-          ? response.videos
-          : extractVideoUrlsFromText(response.source_text);
-
-      const entry: HistoryEntry = {
-        id: createId(),
-        title: response.result.title,
-        date: new Date().toISOString(),
-        input: response.source_text,
-        inputMode: resolvedMode,
-        sourceUrl: resolvedMode === 'link' ? payloadInput : undefined,
-        sourceLabel: resolvedMode === 'link' ? response.source_label : undefined,
-        images: resolvedImages,
-        videos: resolvedVideos,
-        checkedActions: [],
-        notes: '',
-        result: response.result,
-        provider: response.provider,
-        options: { ...options },
-        followUps: [],
-      };
-
-      setHistory((prev) => addHistoryEntry(prev, entry));
-      setIsRestoredFromHistory(false);
-      setActiveHistoryId(entry.id);
-      setCurrentSummary(response.result);
-      setCurrentProvider(response.provider);
-      setActiveSourceText(response.source_text);
-      setActiveSourceUrl(resolvedMode === 'link' ? payloadInput : null);
-      setActiveSourceLabel(resolvedMode === 'link' ? response.source_label : null);
-      setActiveImages(resolvedImages);
-      setActiveVideos(resolvedVideos);
-      setCheckedActions([]);
-      setActiveNotes('');
-      setSelectedMention(null);
-      setFollowUps([]);
-      setIsInputCollapsed(true);
+      applySummarySuccess({
+        response,
+        resolvedMode: 'text',
+      });
     } catch (err) {
       setIsInputCollapsed(false);
+      if (err instanceof ApiClientError && err.code === 'MATURE_CONTENT_BLOCKED') {
+        if (err.holdId) {
+          if (hasValidAdultConfirmation() && !effectiveMature) {
+            setMatureMode(true);
+            saveMatureModeEnabled(true);
+            setMatureAutoNotice('Mature mode turned on for this thread');
+            await resumeHeldSummary({
+              holdId: err.holdId,
+              title: err.title || 'Thread discussion',
+              source: err.source || (resolvedMode === 'link' ? payloadInput : 'pasted text'),
+              sourceNote: err.sourceNote,
+              sourceUrl: resolvedMode === 'link' ? payloadInput : undefined,
+              mode: resolvedMode,
+            });
+            return;
+          }
+
+          setPendingHeldThread({
+            holdId: err.holdId,
+            title: err.title || 'Thread discussion',
+            source: err.source || (resolvedMode === 'link' ? payloadInput : 'pasted text'),
+            sourceNote: err.sourceNote,
+            sourceUrl: resolvedMode === 'link' ? payloadInput : undefined,
+            mode: resolvedMode,
+          });
+          setIsMaturePopupOpen(true);
+          return;
+        }
+        setSummaryError(err.message);
+        setSummaryErrorCode(err.code);
+        setSummaryErrorDiagnostics(err.diagnostics ?? null);
+        return;
+      }
+
       if (err instanceof ApiClientError) {
         setSummaryError(err.message);
         setSummaryErrorCode(err.code ?? null);
+        setSummaryErrorDiagnostics(err.diagnostics ?? null);
       } else {
         setSummaryError(
           err instanceof Error ? err.message : 'Unable to summarize the thread. Try again.',
         );
         setSummaryErrorCode(null);
+        setSummaryErrorDiagnostics(null);
       }
     } finally {
       setIsSummarizing(false);
@@ -767,10 +1001,10 @@ export default function App() {
     setWasTruncated(false);
     setBrowserImportTitle(null);
     setRemovedClutterLines(0);
-    setShowRedditImportPanel(false);
     setIsInputCollapsed(false);
     setSummaryError(null);
     setSummaryErrorCode(null);
+    setSummaryErrorDiagnostics(null);
     void runSummarize('link', trimmed);
   };
 
@@ -780,20 +1014,28 @@ export default function App() {
     setActiveHistoryId(entry.id);
     setBrowserImportTitle(null);
     setRemovedClutterLines(0);
-    setShowRedditImportPanel(false);
     if (entry.inputMode === 'link') {
       setInputMode('link');
       setLinkUrl(entry.sourceUrl ?? '');
       setThreadText('');
       setActiveSourceUrl(entry.sourceUrl ?? null);
       setActiveSourceLabel(entry.sourceLabel ?? null);
+      setActiveSourceNote(entry.sourceNote ?? null);
     } else {
       setInputMode('text');
       setThreadText(entry.input);
       setLinkUrl('');
       setActiveSourceUrl(null);
       setActiveSourceLabel(null);
+      setActiveSourceNote(null);
     }
+    setActiveIsMature(
+      Boolean(
+        entry.isMature ||
+          entry.result.content_note === 'mature' ||
+          entry.result.content_note === 'disturbing',
+      ),
+    );
     setWasTruncated(false);
     setOptions(entry.options ?? { length: 'Normal', language: 'English', focus: '' });
     setCurrentSummary(entry.result);
@@ -808,6 +1050,7 @@ export default function App() {
     setIsInputCollapsed(true);
     setSummaryError(null);
     setSummaryErrorCode(null);
+    setSummaryErrorDiagnostics(null);
     setFollowUpError(null);
   };
 
@@ -871,6 +1114,7 @@ export default function App() {
         question,
         history: followUps,
         language: options.language,
+        matureMode: matureMode || activeIsMature,
       });
 
       const nextTurn: FollowUpTurn = {
@@ -990,14 +1234,15 @@ export default function App() {
                 isCollapsed={isInputCollapsed}
                 hasActiveSummary={Boolean(currentSummary)}
                 summarizeStage={summarizeStage}
-                linkPreview={linkPreview}
-                isPrefetchingLink={isPrefetchingLink}
                 error={summaryError}
                 errorCode={summaryErrorCode}
+                errorDiagnostics={summaryErrorDiagnostics}
                 browserImportTitle={browserImportTitle}
                 removedClutterLines={removedClutterLines}
-                showRedditImportPanel={showRedditImportPanel}
-                onToggleRedditImportPanel={() => setShowRedditImportPanel((prev) => !prev)}
+                matureMode={matureMode}
+                matureAutoNotice={matureAutoNotice}
+                onToggleMatureMode={handleToggleMatureMode}
+                onTurnOffMatureMode={handleTurnOffMatureMode}
                 onChangeMode={handleModeChange}
                 onChangeText={handleTextChange}
                 onChangeLink={handleLinkChange}
@@ -1027,6 +1272,8 @@ export default function App() {
                 sourceText={activeSourceText}
                 sourceUrl={activeSourceUrl}
                 sourceLabel={activeSourceLabel}
+                sourceNote={activeSourceNote}
+                isMature={activeIsMature}
                 sourceChars={activeSourceLabel ? activeSourceText.length : null}
                 images={activeImages}
                 videos={activeVideos}
@@ -1091,7 +1338,21 @@ export default function App() {
             </Suspense>
           </main>
         )}
+
+        <footer className="mt-auto border-t border-[#E2E6EC] dark:border-white/[0.06] px-4 sm:px-6 py-3 text-[12px] text-[#6B7280] dark:text-[#8A8F98]">
+          <span>
+            Reddit links are read through a public archive, so the post ID is sent to that service.
+          </span>
+        </footer>
       </div>
+
+      <MatureConfirmModal
+        isOpen={isMaturePopupOpen}
+        threadTitle={pendingHeldThread?.title}
+        sourceLabel={pendingHeldThread?.source}
+        onConfirm={handleConfirmMatureModal}
+        onCancel={handleCancelMatureModal}
+      />
 
       {isMobileHistoryOpen && (
         <Suspense fallback={null}>

@@ -5,6 +5,7 @@ import {
   extractApiErrorInfo,
   parseErrorResponse,
 } from './apiClient.ts';
+import { formatLinkDiagnosticsLine } from './links.ts';
 
 test('extractApiErrorInfo unwraps Vercel nested error objects without [object Object]', () => {
   const vercelNotFound = extractApiErrorInfo(
@@ -40,7 +41,7 @@ test('ApiClientError constructor guards against [object Object] strings', () => 
   assert.equal(err.message, 'Request failed (500). Try again.');
 });
 
-test('parseErrorResponse handles nested JSON errors, HTML 404/504 pages, and plain strings', async () => {
+test('parseErrorResponse handles nested JSON errors, HTML 404/504 pages, diagnostics, and mature trigger metadata', async () => {
   const nestedJsonRes = new Response(
     JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Not found' } }),
     { status: 404, headers: { 'content-type': 'application/json' } },
@@ -59,11 +60,48 @@ test('parseErrorResponse handles nested JSON errors, HTML 404/504 pages, and pla
   assert.match(parsedHtml.message, /404/);
 
   const stringJson = new Response(
-    JSON.stringify({ error: "Couldn't read that page.", code: 'LINK_FETCH_FAILED' }),
+    JSON.stringify({
+      error: 'The site refused automated access',
+      code: 'SITE_REFUSED',
+      route: 'generic',
+      step: 'fetch',
+      httpStatus: 403,
+      durationMs: 245,
+    }),
     { status: 422, headers: { 'content-type': 'application/json' } },
   );
   const parsedStr = await parseErrorResponse(stringJson);
   assert.equal(parsedStr.status, 422);
-  assert.equal(parsedStr.code, 'LINK_FETCH_FAILED');
-  assert.equal(parsedStr.message, "Couldn't read that page.");
+  assert.equal(parsedStr.code, 'SITE_REFUSED');
+  assert.equal(parsedStr.message, 'The site refused automated access');
+  assert.deepEqual(parsedStr.diagnostics, {
+    route: 'generic',
+    step: 'fetch',
+    status: 403,
+    durationMs: 245,
+  });
+  assert.equal(
+    formatLinkDiagnosticsLine(parsedStr.diagnostics!),
+    'route: generic · step: fetch · status: 403 · 245 ms',
+  );
+
+  const matureTriggerRes = new Response(
+    JSON.stringify({
+      error: 'Blocked for 18+',
+      code: 'MATURE_CONTENT_BLOCKED',
+      holdId: 'hold123',
+      title: 'Thread title',
+      source: 'reddit.com',
+      source_note: 'Source: reddit.com, read from a public archive',
+      isMatureTrigger: true,
+    }),
+    { status: 422, headers: { 'content-type': 'application/json' } },
+  );
+  const parsedMature = await parseErrorResponse(matureTriggerRes);
+  assert.equal(parsedMature.code, 'MATURE_CONTENT_BLOCKED');
+  assert.equal(parsedMature.holdId, 'hold123');
+  assert.equal(parsedMature.title, 'Thread title');
+  assert.equal(parsedMature.sourceNote, 'Source: reddit.com, read from a public archive');
+  assert.equal(parsedMature.isMatureTrigger, true);
 });
+

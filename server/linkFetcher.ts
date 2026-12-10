@@ -1,11 +1,19 @@
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import * as cheerio from 'cheerio';
-import type { ThreadImage, ThreadVideo } from '../src/types/thread.ts';
+import type {
+  LinkDiagnostics,
+  LinkFetchStep,
+  LinkRouteKind,
+  ThreadImage,
+  ThreadVideo,
+} from '../src/types/thread.ts';
 import {
   MAX_THREAD_CHARS,
   classifyVideoUrl,
   deriveRedditAudioCandidates,
+  estimateCommentCount,
   extractImageUrlsFromText,
   extractRedditVideoId,
   extractVideoUrlsFromText,
@@ -13,45 +21,114 @@ import {
   truncateThreadInput,
 } from '../src/utils/threadParser.ts';
 
+/*
+ * SELF-TEST CASES (verified in server/server.test.ts):
+ * Hostname classifier:
+ *   https://www.reddit.com/r/x/comments/abc/t/ -> reddit
+ *   https://redd.it/abc                         -> reddit
+ *   https://news.ycombinator.com/item?id=1      -> hackernews
+ *   https://en.wikipedia.org/wiki/Chair         -> generic
+ *   https://notreddit.com/                      -> generic
+ *   https://reddit.com.evil.com/                -> generic
+ * End-to-end link routing & mature-gate scenarios:
+ *   1. Normal Reddit thread (Arctic Shift post + top-sorted comments)
+ *   2. Reddit thread from today (<48h adds incomplete-scores note)
+ *   3. NSFW Reddit thread (over_18=true): Mature mode off -> held in memory, nothing sent to AI; Mature mode on -> summarized cleanly
+ *   4. Reddit share link (/r/sub/s/code): resolves redirect or returns share-link instruction
+ *   5. Reddit link missing from archive: Tavily best-effort when Mature off, compact failure message otherwise
+ *   6. Hacker News link (hn.algolia.com item with flattened depth + authors)
+ *   7. Normal generic article link (Wikipedia, news article, GitHub issue)
+ *   8. Login-walled / 401-403-429 page -> specific message + "Paste text instead" + collapsed Details
+ *   9. Private IP / metadata address (127.0.0.1, 10.0.0.1, 169.254.169.254) -> refused
+ *  10. Pasted web page with clutter lines -> cleaned client-side with removed line note
+ */
+
 export const MAX_REDIRECTS = 3;
-export const FETCH_TIMEOUT_MS = 10_000;
+export const FETCH_TIMEOUT_MS = 8_000;
+export const STEP_TIMEOUT_MS = 8_000;
+export const TOTAL_LINK_BUDGET_MS = 20_000;
+export const ARCHIVE_RETRY_DELAY_MS = 1_000;
 export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MB
 export const MIN_EXTRACTED_CHARS = 80;
 export const REDDIT_MIN_TAVILY_CHARS = 800;
 export const TAVILY_EXTRACT_ENDPOINT = 'https://api.tavily.com/extract';
+export const ARCTIC_SHIFT_BASE_URL = 'https://arctic-shift.photon-reddit.com';
 export const REDDIT_USER_AGENT = 'Threadwise/1.0 (discussion summarizer; +https://threadwise.app)';
 export const LINK_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+export const HELD_THREAD_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const LINK_CACHE_MAX_ENTRIES = 50;
+const HELD_THREAD_MAX_ENTRIES = 50;
 
+export const INVALID_LINK_MESSAGE = "That doesn't look like a valid link.";
+export const DNS_FAILURE_MESSAGE = "Couldn't find that website. Check the link.";
+export const SITE_REFUSED_MESSAGE = 'The site refused automated access';
+export const EMPTY_EXTRACTION_MESSAGE = "The page didn't contain readable text";
+export const LOGIN_OR_AGE_WALL_MESSAGE =
+  "This page needs a login or age check, so Threadwise can't open it from a link. Copy and paste the text instead.";
 export const DEFAULT_LINK_ERROR_MESSAGE =
   "Couldn't read that page. It may block automated access, need a login or load its content with JavaScript. Paste the text instead.";
 export const HN_LINK_ERROR_MESSAGE =
   "Couldn't load that Hacker News thread. Check the link or paste the text.";
-export const REDDIT_IMPORT_NEEDED_MESSAGE =
-  'Reddit blocks servers from reading its pages.';
+export const REDDIT_SHARE_LINK_MESSAGE =
+  "That's a Reddit share link. Open it in your browser and paste the full address from the address bar.";
+export const REDDIT_ARCHIVE_ERROR_MESSAGE =
+  "Couldn't load this Reddit thread. The public archive may not have it yet, or isn't responding. Try again later or paste the text.";
 
 export type LinkFetchErrorCode =
+  | 'DNS_FAILED'
+  | 'SITE_REFUSED'
+  | 'LOGIN_OR_AGE_WALL'
+  | 'EMPTY_EXTRACTION'
   | 'LINK_FETCH_FAILED'
   | 'HN_FETCH_FAILED'
-  | 'REDDIT_IMPORT_NEEDED';
+  | 'REDDIT_SHARE_LINK'
+  | 'REDDIT_ARCHIVE_FAILED';
+
+export interface LinkErrorMetadata {
+  route?: LinkRouteKind;
+  step?: LinkFetchStep;
+  httpStatus?: number;
+  durationMs?: number;
+}
 
 export class LinkValidationError extends Error {
-  constructor(message: string = "That doesn't look like a valid link.") {
+  readonly route: LinkRouteKind;
+  readonly step: LinkFetchStep;
+  readonly httpStatus?: number;
+  readonly durationMs: number;
+
+  constructor(
+    message: string = INVALID_LINK_MESSAGE,
+    meta?: LinkErrorMetadata,
+  ) {
     super(message);
     this.name = 'LinkValidationError';
+    this.route = meta?.route ?? 'generic';
+    this.step = meta?.step ?? 'classify';
+    this.httpStatus = meta?.httpStatus;
+    this.durationMs = meta?.durationMs ?? 0;
   }
 }
 
 export class LinkFetchError extends Error {
   readonly code: LinkFetchErrorCode;
+  readonly route: LinkRouteKind;
+  readonly step: LinkFetchStep;
+  readonly httpStatus?: number;
+  readonly durationMs: number;
 
   constructor(
     message: string = DEFAULT_LINK_ERROR_MESSAGE,
     code: LinkFetchErrorCode = 'LINK_FETCH_FAILED',
+    meta?: LinkErrorMetadata,
   ) {
     super(message);
     this.name = 'LinkFetchError';
     this.code = code;
+    this.route = meta?.route ?? 'generic';
+    this.step = meta?.step ?? 'fetch';
+    this.httpStatus = meta?.httpStatus;
+    this.durationMs = meta?.durationMs ?? 0;
   }
 }
 
@@ -61,6 +138,38 @@ const defaultDnsLookup: DnsLookupFn = async (hostname: string) => {
   const results = await dns.lookup(hostname, { all: true, verbatim: true });
   return results.map((r) => ({ address: r.address, family: r.family }));
 };
+
+export function formatLinkDiagnosticsLine(diag: LinkDiagnostics): string {
+  const parts = [`route: ${diag.route}`, `step: ${diag.step}`];
+  if (typeof diag.status === 'number' && Number.isFinite(diag.status) && diag.status > 0) {
+    parts.push(`status: ${diag.status}`);
+  }
+  parts.push(`${Math.max(0, Math.round(diag.durationMs))} ms`);
+  return parts.join(' · ');
+}
+
+export function logFetchLinkTelemetry(params: {
+  ok: boolean;
+  route: LinkRouteKind;
+  step: LinkFetchStep;
+  status?: number;
+  durationMs: number;
+}): void {
+  try {
+    console.log(
+      JSON.stringify({
+        event: 'fetch_link',
+        ok: params.ok,
+        route: params.route,
+        step: params.step,
+        status: typeof params.status === 'number' ? params.status : null,
+        durationMs: Math.max(0, Math.round(params.durationMs)),
+      }),
+    );
+  } catch {
+    // Ignore logging failures
+  }
+}
 
 function ipv4ToInt(ip: string): number | null {
   const parts = ip.split('.');
@@ -202,28 +311,99 @@ export function isBlockedIp(rawIp: string): boolean {
   return true;
 }
 
+async function lookupWithTimeout(
+  hostLower: string,
+  dnsLookup: DnsLookupFn,
+  timeoutMs: number,
+): Promise<Array<{ address: string; family: number }>> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      dnsLookup(hostLower),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('DNS_TIMEOUT')), Math.max(100, timeoutMs));
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+const EXACT_REDDIT_HOSTNAMES = new Set<string>([
+  'reddit.com',
+  'www.reddit.com',
+  'old.reddit.com',
+  'np.reddit.com',
+  'redd.it',
+]);
+
+export function classifyUrlHostname(hostname: string): LinkRouteKind {
+  const lower = hostname.trim().toLowerCase().replace(/\.+$/, '');
+  if (EXACT_REDDIT_HOSTNAMES.has(lower)) {
+    return 'reddit';
+  }
+  if (lower === 'news.ycombinator.com') {
+    return 'hackernews';
+  }
+  return 'generic';
+}
+
+export function classifyUrl(rawUrl: string): LinkRouteKind {
+  const parsed = new URL(rawUrl.trim());
+  return classifyUrlHostname(parsed.hostname);
+}
+
+export function isRedditHostname(hostname: string): boolean {
+  return classifyUrlHostname(hostname) === 'reddit';
+}
+
+export function isHackerNewsHostname(hostname: string): boolean {
+  return classifyUrlHostname(hostname) === 'hackernews';
+}
+
 export async function validateSafeHttpUrl(
   rawUrl: string,
   dnsLookup: DnsLookupFn = defaultDnsLookup,
+  options?: { route?: LinkRouteKind; timeoutMs?: number; startMs?: number },
 ): Promise<URL> {
+  const startMs = options?.startMs ?? Date.now();
+  const routeHint = options?.route;
   const trimmed = rawUrl.trim();
   if (!trimmed) {
-    throw new LinkValidationError();
+    throw new LinkValidationError(INVALID_LINK_MESSAGE, {
+      route: routeHint ?? 'generic',
+      step: 'classify',
+      durationMs: Date.now() - startMs,
+    });
   }
 
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new LinkValidationError();
+    throw new LinkValidationError(INVALID_LINK_MESSAGE, {
+      route: routeHint ?? 'generic',
+      step: 'classify',
+      durationMs: Date.now() - startMs,
+    });
   }
 
+  const route = routeHint ?? classifyUrlHostname(parsed.hostname);
+
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new LinkValidationError();
+    throw new LinkValidationError(INVALID_LINK_MESSAGE, {
+      route,
+      step: 'classify',
+      durationMs: Date.now() - startMs,
+    });
   }
 
   if (parsed.username || parsed.password || !parsed.hostname) {
-    throw new LinkValidationError();
+    throw new LinkValidationError(INVALID_LINK_MESSAGE, {
+      route,
+      step: 'classify',
+      durationMs: Date.now() - startMs,
+    });
   }
 
   const hostLower = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
@@ -233,47 +413,58 @@ export async function validateSafeHttpUrl(
     hostLower.endsWith('.local') ||
     hostLower.endsWith('.internal')
   ) {
-    throw new LinkValidationError();
+    throw new LinkValidationError(INVALID_LINK_MESSAGE, {
+      route,
+      step: 'classify',
+      durationMs: Date.now() - startMs,
+    });
   }
 
   if (net.isIP(hostLower) !== 0) {
     if (isBlockedIp(hostLower)) {
-      throw new LinkValidationError();
+      throw new LinkValidationError(INVALID_LINK_MESSAGE, {
+        route,
+        step: 'classify',
+        durationMs: Date.now() - startMs,
+      });
     }
     return parsed;
   }
 
   let addresses: Array<{ address: string; family: number }>;
   try {
-    addresses = await dnsLookup(hostLower);
+    addresses = await lookupWithTimeout(
+      hostLower,
+      dnsLookup,
+      options?.timeoutMs ?? STEP_TIMEOUT_MS,
+    );
   } catch {
-    throw new LinkFetchError();
+    throw new LinkFetchError(DNS_FAILURE_MESSAGE, 'DNS_FAILED', {
+      route,
+      step: 'dns',
+      durationMs: Date.now() - startMs,
+    });
   }
 
   if (!addresses || addresses.length === 0) {
-    throw new LinkFetchError();
+    throw new LinkFetchError(DNS_FAILURE_MESSAGE, 'DNS_FAILED', {
+      route,
+      step: 'dns',
+      durationMs: Date.now() - startMs,
+    });
   }
 
   for (const entry of addresses) {
     if (isBlockedIp(entry.address)) {
-      throw new LinkValidationError();
+      throw new LinkValidationError(INVALID_LINK_MESSAGE, {
+        route,
+        step: 'dns',
+        durationMs: Date.now() - startMs,
+      });
     }
   }
 
   return parsed;
-}
-
-export function isRedditHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  return (
-    lower === 'reddit.com' ||
-    lower === 'redd.it' ||
-    lower.endsWith('.reddit.com')
-  );
-}
-
-export function isHackerNewsHostname(hostname: string): boolean {
-  return hostname.toLowerCase() === 'news.ycombinator.com';
 }
 
 export function extractHackerNewsItemId(url: URL): string | null {
@@ -284,8 +475,13 @@ export function extractHackerNewsItemId(url: URL): string | null {
   return /^\d{1,12}$/.test(rawId) ? rawId : null;
 }
 
+export function isRedditShareUrl(url: URL): boolean {
+  if (!isRedditHostname(url.hostname)) return false;
+  return /^\/(?:r\/[^/]+\/)?s\/[a-z0-9_-]+(?:\/|$)/i.test(url.pathname);
+}
+
 export function extractRedditPostId(url: URL): string | null {
-  const host = url.hostname.toLowerCase();
+  const host = url.hostname.toLowerCase().replace(/\.+$/, '');
   if (host === 'redd.it') {
     const shortMatch = url.pathname.match(/^\/([a-z0-9]{4,12})(?:\/|$)/i);
     return shortMatch ? shortMatch[1] : null;
@@ -1368,15 +1564,89 @@ async function readResponseWithLimit(
 }
 
 export interface FetchThreadResult {
+  status: 'ok' | 'needs_mature';
+  text: string;
   sourceText: string;
+  title: string;
+  source: string;
   sourceLabel: string;
+  over18: boolean;
   charCount: number;
   images: ThreadImage[];
   videos: ThreadVideo[];
+  estimatedComments: number;
+  route: LinkRouteKind;
+  step: LinkFetchStep;
+  httpStatus?: number;
+  durationMs: number;
+  isNewThread?: boolean;
+  sourceNote?: string;
+  postId?: string;
+  holdId?: string;
+}
+
+export interface HeldMatureThread {
+  holdId: string;
+  postId?: string;
+  title: string;
+  source: string;
+  sourceNote?: string;
+  sourceText: string;
+  images: ThreadImage[];
+  videos: ThreadVideo[];
+  estimatedComments: number;
+  isNewThread?: boolean;
+  createdAt: number;
+  expiresAt: number;
 }
 
 const linkResultCache = new Map<string, { value: FetchThreadResult; expiresAt: number }>();
 const inFlightLinkFetches = new Map<string, Promise<FetchThreadResult>>();
+const heldMatureThreads = new Map<string, HeldMatureThread>();
+
+function pruneExpiredHeldThreads(): void {
+  const now = Date.now();
+  for (const [id, entry] of heldMatureThreads.entries()) {
+    if (now > entry.expiresAt) {
+      heldMatureThreads.delete(id);
+    }
+  }
+}
+
+export function holdMatureThread(
+  entry: Omit<HeldMatureThread, 'holdId' | 'createdAt' | 'expiresAt'>,
+  ttlMs: number = HELD_THREAD_TTL_MS,
+): string {
+  pruneExpiredHeldThreads();
+  if (heldMatureThreads.size >= HELD_THREAD_MAX_ENTRIES) {
+    const oldest = heldMatureThreads.keys().next().value;
+    if (oldest) heldMatureThreads.delete(oldest);
+  }
+  const holdId = crypto.randomBytes(16).toString('hex');
+  const now = Date.now();
+  heldMatureThreads.set(holdId, {
+    ...entry,
+    holdId,
+    createdAt: now,
+    expiresAt: now + ttlMs,
+  });
+  return holdId;
+}
+
+export function getHeldMatureThread(holdId: string): HeldMatureThread | null {
+  pruneExpiredHeldThreads();
+  const entry = heldMatureThreads.get(holdId);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    heldMatureThreads.delete(holdId);
+    return null;
+  }
+  return entry;
+}
+
+export function discardHeldMatureThread(holdId: string): boolean {
+  return heldMatureThreads.delete(holdId);
+}
 
 function getCachedLinkResult(key: string): FetchThreadResult | null {
   const entry = linkResultCache.get(key);
@@ -1402,6 +1672,40 @@ function setCachedLinkResult(key: string, value: FetchThreadResult): void {
 export function clearLinkCacheForTests(): void {
   linkResultCache.clear();
   inFlightLinkFetches.clear();
+  heldMatureThreads.clear();
+}
+
+export function hasRedditLoginOrAgeGateWording(text: string): boolean {
+  const lower = text.toLowerCase();
+  const gatePhrases = [
+    'log in',
+    'over 18',
+    'nsfw',
+    'confirm your age',
+    'adult content',
+  ];
+  return gatePhrases.some((phrase) => lower.includes(phrase));
+}
+
+export function looksLikeGenericLoginOrAgeWall(text: string, status?: number): boolean {
+  const trimmed = text.trim();
+  if (status === 401 && trimmed.length < 400) return true;
+  if (trimmed.length >= 600) return false;
+  const lower = trimmed.toLowerCase();
+  const patterns = [
+    'log in to continue',
+    'sign in to continue',
+    'sign in to view',
+    'create a free account',
+    'subscribe to read',
+    'confirm your age',
+    'you must be 18',
+    'are you over 18',
+    'enable javascript and cookies',
+    'verify you are human',
+    'adult content',
+  ];
+  return patterns.some((p) => lower.includes(p));
 }
 
 export function looksLikeRedditPostWithComments(text: string): boolean {
@@ -1418,7 +1722,6 @@ export function looksLikeRedditPostWithComments(text: string): boolean {
     'please wait a moment',
     'enable javascript and cookies',
     'prove you are human',
-    'log in or sign up',
   ];
   if (blockSignals.some((sig) => lower.includes(sig)) && trimmed.length < 1800) {
     return false;
@@ -1430,9 +1733,9 @@ export function looksLikeRedditPostWithComments(text: string): boolean {
   }
 
   const hasAuthorOrThreadSignal =
-    /(?:^|\s)u\/[a-z0-9_-]+/i.test(trimmed) ||
+    /(?:^|\s)(?:u|r)\/[a-z0-9_-]+/i.test(trimmed) ||
     /\b(?:\d+\s*(?:pts?|points?|upvotes?|comments?|replies)|ago)\b/i.test(trimmed) ||
-    /(?:^|\n)\s*[-•*]\s+/.test(trimmed);
+    /(?:^|\n)\s*(?:[-•*]|#{1,4})\s+/.test(trimmed);
 
   return hasAuthorOrThreadSignal;
 }
@@ -1441,14 +1744,18 @@ export async function fetchViaTavilyExtract(
   targetUrl: string,
   tavilyApiKey: string,
   fetchFn: typeof fetch = fetch,
+  options?: { extractDepth?: 'basic' | 'advanced'; timeoutMs?: number },
 ): Promise<string | null> {
   const apiKey = tavilyApiKey.trim();
   if (!apiKey) return null;
 
+  const extractDepth = options?.extractDepth ?? 'basic';
+  const timeoutMs = Math.max(500, Math.min(STEP_TIMEOUT_MS, options?.timeoutMs ?? STEP_TIMEOUT_MS));
+
   try {
     const res = await fetchFn(TAVILY_EXTRACT_ENDPOINT, {
       method: 'POST',
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
@@ -1456,7 +1763,7 @@ export async function fetchViaTavilyExtract(
       },
       body: JSON.stringify({
         urls: [targetUrl],
-        extract_depth: 'basic',
+        extract_depth: extractDepth,
       }),
     });
     if (!res.ok) return null;
@@ -1485,12 +1792,358 @@ export async function fetchViaTavilyExtract(
   }
 }
 
+function getRemainingStepTimeout(deadlineMs: number): number {
+  const remaining = deadlineMs - Date.now();
+  return Math.max(400, Math.min(STEP_TIMEOUT_MS, remaining));
+}
+
+function extractHtmlTitle(html: string): string {
+  const $ = cheerio.load(html);
+  return normalizeWhitespace($('title').first().text());
+}
+
+interface ArcticShiftPost extends RedditPostData {
+  id?: string;
+  author?: string;
+  subreddit?: string;
+  subreddit_name_prefixed?: string;
+  over_18?: boolean | number | string;
+  created_utc?: number;
+  num_comments?: number;
+}
+
+interface ArcticShiftCommentData {
+  id?: string;
+  author?: string;
+  body?: string;
+  score?: number;
+  ups?: number;
+  created_utc?: number;
+  replies?:
+    | {
+        kind?: string;
+        data?: {
+          children?: ArcticShiftCommentNode[];
+        };
+      }
+    | ArcticShiftCommentNode[]
+    | ''
+    | null;
+}
+
+interface ArcticShiftCommentNode {
+  kind?: string;
+  data?: ArcticShiftCommentData;
+  // Support direct comment objects as well
+  id?: string;
+  author?: string;
+  body?: string;
+  score?: number;
+  ups?: number;
+  replies?: ArcticShiftCommentData['replies'];
+}
+
+function normalizeArcticCommentNode(node: unknown): {
+  author: string;
+  body: string;
+  score: number;
+  children: unknown[];
+} | null {
+  if (!node || typeof node !== 'object') return null;
+  const record = node as ArcticShiftCommentNode;
+  if (record.kind === 'more') return null;
+
+  const data: ArcticShiftCommentData =
+    record.data && typeof record.data === 'object' ? record.data : record;
+
+  const rawBody = typeof data.body === 'string' ? normalizeWhitespace(data.body) : '';
+  const rawAuthor = typeof data.author === 'string' ? data.author.trim() : '';
+
+  let childList: unknown[] = [];
+  if (Array.isArray(data.replies)) {
+    childList = data.replies;
+  } else if (data.replies && typeof data.replies === 'object') {
+    const repliesObj = data.replies as { data?: { children?: unknown[] } };
+    if (Array.isArray(repliesObj.data?.children)) {
+      childList = repliesObj.data.children;
+    }
+  }
+
+  return {
+    author: rawAuthor,
+    body: rawBody,
+    score:
+      typeof data.score === 'number' && Number.isFinite(data.score)
+        ? data.score
+        : typeof data.ups === 'number' && Number.isFinite(data.ups)
+          ? data.ups
+          : 0,
+    children: childList,
+  };
+}
+
+function isDeletedOrEmptyValue(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  return !lower || lower === '[deleted]' || lower === '[removed]';
+}
+
+export function formatArcticShiftCommentsTree(rawTree: unknown): string[] {
+  const rootNodes: unknown[] = Array.isArray(rawTree)
+    ? rawTree
+    : rawTree && typeof rawTree === 'object' && Array.isArray((rawTree as { data?: unknown[] }).data)
+      ? ((rawTree as { data: unknown[] }).data ?? [])
+      : [];
+
+  interface FormattedNode {
+    score: number;
+    line: string;
+    replies: FormattedNode[];
+  }
+
+  const buildNodes = (nodes: unknown[], depth: number): FormattedNode[] => {
+    const out: FormattedNode[] = [];
+    for (const rawNode of nodes) {
+      const parsed = normalizeArcticCommentNode(rawNode);
+      if (!parsed) continue;
+      const bodyInvalid = isDeletedOrEmptyValue(parsed.body);
+      const authorInvalid = isDeletedOrEmptyValue(parsed.author);
+
+      const childNodes = buildNodes(parsed.children, depth + 1);
+      if (bodyInvalid || authorInvalid) {
+        // Do not emit deleted/empty comments themselves; preserve valid replies if any exist
+        continue;
+      }
+
+      const indent = '  '.repeat(Math.min(depth, 3));
+      const authorLabel = parsed.author.startsWith('u/') ? parsed.author : `u/${parsed.author}`;
+      out.push({
+        score: parsed.score,
+        line: `${indent}- (${parsed.score} pts) ${authorLabel}: ${parsed.body}`,
+        replies: childNodes,
+      });
+    }
+
+    out.sort((a, b) => b.score - a.score);
+    return out;
+  };
+
+  const flattened: string[] = [];
+  const appendTree = (items: FormattedNode[]) => {
+    for (const item of items) {
+      flattened.push(item.line);
+      if (item.replies.length > 0) {
+        appendTree(item.replies);
+      }
+    }
+  };
+
+  appendTree(buildNodes(rootNodes, 0));
+  return flattened;
+}
+
+export function buildArcticShiftRedditText(
+  post: ArcticShiftPost | null | undefined,
+  commentsPayload: unknown,
+): { title: string; text: string; over18: boolean; isNewThread: boolean } {
+  const title = post?.title ? normalizeWhitespace(post.title) : '';
+  const bodyRaw = post?.selftext ? normalizeWhitespace(post.selftext) : '';
+  const body = isDeletedOrEmptyValue(bodyRaw) ? '' : bodyRaw;
+  const authorRaw = typeof post?.author === 'string' ? post.author.trim() : '';
+  const subredditRaw = typeof post?.subreddit === 'string' ? post.subreddit.trim() : '';
+
+  const lines: string[] = [];
+  if (title) {
+    lines.push(title);
+  }
+  const metaParts: string[] = [];
+  if (!isDeletedOrEmptyValue(authorRaw)) {
+    metaParts.push(authorRaw.startsWith('u/') ? authorRaw : `u/${authorRaw}`);
+  }
+  if (subredditRaw) {
+    metaParts.push(subredditRaw.startsWith('r/') ? subredditRaw : `r/${subredditRaw}`);
+  }
+  if (metaParts.length > 0) {
+    lines.push(metaParts.join(' · '));
+  }
+  if (body) {
+    lines.push('');
+    lines.push(body);
+  }
+
+  const commentLines = formatArcticShiftCommentsTree(commentsPayload);
+  if (commentLines.length > 0) {
+    lines.push('');
+    lines.push(...commentLines);
+  }
+
+  const text = truncateThreadInput(lines.join('\n').trim()).text.slice(0, MAX_THREAD_CHARS);
+  const over18 =
+    post?.over_18 === true ||
+    post?.over_18 === 1 ||
+    String(post?.over_18 ?? '').toLowerCase() === 'true';
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const isNewThread =
+    typeof post?.created_utc === 'number' &&
+    Number.isFinite(post.created_utc) &&
+    nowSec - post.created_utc < 48 * 3600;
+
+  return {
+    title: title || 'Reddit thread',
+    text,
+    over18,
+    isNewThread,
+  };
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchArcticJsonWithRetry(
+  url: string,
+  fetchFn: typeof fetch,
+  deadlineMs: number,
+): Promise<{ ok: boolean; status?: number; json: unknown }> {
+  let lastStatus: number | undefined;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const timeoutMs = getRemainingStepTimeout(deadlineMs);
+    if (timeoutMs < 450 && attempt > 0) break;
+
+    let shouldRetry = false;
+    try {
+      const response = await fetchFn(url, {
+        method: 'GET',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          'User-Agent': REDDIT_USER_AGENT,
+          Accept: 'application/json',
+        },
+      });
+      lastStatus = response.status;
+      if (response.status >= 500 && attempt === 0) {
+        shouldRetry = true;
+      } else if (!response.ok) {
+        return { ok: false, status: response.status, json: null };
+      } else {
+        const raw = await readResponseWithLimit(response, MAX_RESPONSE_BYTES);
+        const parsed = JSON.parse(raw) as unknown;
+        return { ok: true, status: response.status, json: parsed };
+      }
+    } catch {
+      if (attempt === 0) {
+        shouldRetry = true;
+      }
+    }
+
+    if (shouldRetry && deadlineMs - Date.now() > ARCHIVE_RETRY_DELAY_MS + 600) {
+      await sleepMs(ARCHIVE_RETRY_DELAY_MS);
+    } else {
+      break;
+    }
+  }
+
+  return { ok: false, status: lastStatus, json: null };
+}
+
+async function resolveRedditShareLink(
+  shareUrl: URL,
+  fetchFn: typeof fetch,
+  dnsLookup: DnsLookupFn,
+  deadlineMs: number,
+  startMs: number,
+): Promise<{ postId: string; resolvedUrl: URL }> {
+  let targetUrlStr = shareUrl.toString();
+  let lastStatus: number | undefined;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    let response: Response;
+    try {
+      response = await fetchFn(targetUrlStr, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(getRemainingStepTimeout(deadlineMs)),
+        headers: {
+          'User-Agent': REDDIT_USER_AGENT,
+          Accept: 'text/html,application/xhtml+xml;q=0.9',
+        },
+      });
+      lastStatus = response.status;
+    } catch {
+      throw new LinkFetchError(REDDIT_SHARE_LINK_MESSAGE, 'REDDIT_SHARE_LINK', {
+        route: 'reddit',
+        step: 'classify',
+        httpStatus: lastStatus,
+        durationMs: Date.now() - startMs,
+      });
+    }
+
+    if (
+      response.status === 301 ||
+      response.status === 302 ||
+      response.status === 303 ||
+      response.status === 307 ||
+      response.status === 308
+    ) {
+      const location = response.headers.get('location');
+      if (!location || hop === MAX_REDIRECTS) {
+        break;
+      }
+      const nextUrl = await validateSafeHttpUrl(new URL(location, targetUrlStr).toString(), dnsLookup, {
+        route: 'reddit',
+        timeoutMs: getRemainingStepTimeout(deadlineMs),
+        startMs,
+      });
+      const candidateId = extractRedditPostId(nextUrl);
+      if (candidateId) {
+        return { postId: candidateId, resolvedUrl: nextUrl };
+      }
+      targetUrlStr = nextUrl.toString();
+      continue;
+    }
+
+    if (response.ok) {
+      try {
+        const html = await readResponseWithLimit(response, MAX_RESPONSE_BYTES);
+        const $ = cheerio.load(html);
+        const canonical =
+          $('link[rel="canonical"]').attr('href') ||
+          $('meta[property="og:url"]').attr('content');
+        if (canonical) {
+          const canonicalUrl = new URL(canonical, targetUrlStr);
+          const candidateId = extractRedditPostId(canonicalUrl);
+          if (candidateId) {
+            return { postId: candidateId, resolvedUrl: canonicalUrl };
+          }
+        }
+      } catch {
+        // Ignore parse error and fall through to share-link message
+      }
+    }
+    break;
+  }
+
+  throw new LinkFetchError(REDDIT_SHARE_LINK_MESSAGE, 'REDDIT_SHARE_LINK', {
+    route: 'reddit',
+    step: 'classify',
+    httpStatus: lastStatus,
+    durationMs: Date.now() - startMs,
+  });
+}
+
 export async function fetchHackerNewsThread(
   itemId: string,
   fetchFn: typeof fetch = fetch,
+  deadlineMs: number = Date.now() + TOTAL_LINK_BUDGET_MS,
+  startMs: number = Date.now(),
 ): Promise<FetchThreadResult> {
   if (!/^\d{1,12}$/.test(itemId)) {
-    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
+    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED', {
+      route: 'hackernews',
+      step: 'classify',
+      durationMs: Date.now() - startMs,
+    });
   }
 
   const endpoint = `https://hn.algolia.com/api/v1/items/${encodeURIComponent(itemId)}`;
@@ -1498,18 +2151,27 @@ export async function fetchHackerNewsThread(
   try {
     response = await fetchFn(endpoint, {
       method: 'GET',
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal: AbortSignal.timeout(getRemainingStepTimeout(deadlineMs)),
       headers: {
         Accept: 'application/json',
         'User-Agent': REDDIT_USER_AGENT,
       },
     });
   } catch {
-    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
+    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED', {
+      route: 'hackernews',
+      step: 'fetch',
+      durationMs: Date.now() - startMs,
+    });
   }
 
   if (!response.ok) {
-    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
+    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED', {
+      route: 'hackernews',
+      step: 'fetch',
+      httpStatus: response.status,
+      durationMs: Date.now() - startMs,
+    });
   }
 
   let parsed: HackerNewsAlgoliaItem;
@@ -1517,25 +2179,68 @@ export async function fetchHackerNewsThread(
     const rawBody = await readResponseWithLimit(response, MAX_RESPONSE_BYTES);
     parsed = JSON.parse(rawBody) as HackerNewsAlgoliaItem;
   } catch {
-    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
+    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED', {
+      route: 'hackernews',
+      step: 'extract',
+      httpStatus: response.status,
+      durationMs: Date.now() - startMs,
+    });
   }
 
   const sourceText = flattenHackerNewsItem(parsed);
   if (!sourceText || sourceText.length < 20) {
-    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
+    throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED', {
+      route: 'hackernews',
+      step: 'extract',
+      httpStatus: response.status,
+      durationMs: Date.now() - startMs,
+    });
   }
 
+  const title =
+    typeof parsed.title === 'string' && normalizeWhitespace(parsed.title)
+      ? normalizeWhitespace(parsed.title)
+      : 'Hacker News discussion';
+
+  const videos = await resolveRedditVideoAudioUrls(extractVideoUrlsFromText(sourceText), fetchFn);
   return {
+    status: 'ok',
+    text: sourceText,
     sourceText,
+    title,
+    source: 'news.ycombinator.com',
     sourceLabel: 'news.ycombinator.com',
+    over18: false,
     charCount: sourceText.length,
     images: extractImageUrlsFromText(sourceText),
-    videos: await resolveRedditVideoAudioUrls(extractVideoUrlsFromText(sourceText), fetchFn),
+    videos,
+    estimatedComments: estimateCommentCount(sourceText),
+    route: 'hackernews',
+    step: 'extract',
+    httpStatus: response.status,
+    durationMs: Date.now() - startMs,
   };
 }
 
-export async function fetchAndExtractThreadFromUrl(
+function resolveRedditMatureResult(
+  result: FetchThreadResult,
+  matureMode: boolean,
+): FetchThreadResult {
+  if (result.over18 && !matureMode) {
+    return {
+      ...result,
+      status: 'needs_mature',
+    };
+  }
+  return {
+    ...result,
+    status: 'ok',
+  };
+}
+
+export async function routeLink(
   rawUrl: string,
+  matureMode: boolean = false,
   deps?: {
     fetchFn?: typeof fetch;
     dnsLookup?: DnsLookupFn;
@@ -1543,6 +2248,8 @@ export async function fetchAndExtractThreadFromUrl(
     skipCache?: boolean;
   },
 ): Promise<FetchThreadResult> {
+  const startMs = Date.now();
+  const deadlineMs = startMs + TOTAL_LINK_BUDGET_MS;
   const fetchFn = deps?.fetchFn ?? fetch;
   const dnsLookup = deps?.dnsLookup ?? defaultDnsLookup;
   const useCache = !(deps?.skipCache ?? Boolean(deps?.fetchFn));
@@ -1551,70 +2258,243 @@ export async function fetchAndExtractThreadFromUrl(
       ? (deps.tavilyApiKey || '').trim()
       : (process.env.TAVILY_API_KEY || '').trim();
 
-  const currentUrl = await validateSafeHttpUrl(rawUrl, dnsLookup);
-  const cacheKey = currentUrl.toString();
+  // 1. Validate URL + SSRF/DNS check; classify strictly by exact hostname FIRST
+  const currentUrl = await validateSafeHttpUrl(rawUrl, dnsLookup, {
+    timeoutMs: getRemainingStepTimeout(deadlineMs),
+    startMs,
+  });
+  const route = classifyUrlHostname(currentUrl.hostname);
 
-  if (useCache) {
-    const cached = getCachedLinkResult(cacheKey);
-    if (cached) return cached;
-    const inflight = inFlightLinkFetches.get(cacheKey);
-    if (inflight) return inflight;
+  // 2. Hacker News route
+  if (route === 'hackernews') {
+    const cacheKey = `hn:${currentUrl.toString()}`;
+    if (useCache) {
+      const cached = getCachedLinkResult(cacheKey);
+      if (cached) {
+        return { ...cached, durationMs: Date.now() - startMs };
+      }
+      const inflight = inFlightLinkFetches.get(cacheKey);
+      if (inflight) return inflight;
+    }
+
+    const runHn = async (): Promise<FetchThreadResult> => {
+      const itemId = extractHackerNewsItemId(currentUrl);
+      if (!itemId) {
+        throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED', {
+          route: 'hackernews',
+          step: 'classify',
+          durationMs: Date.now() - startMs,
+        });
+      }
+      return fetchHackerNewsThread(itemId, fetchFn, deadlineMs, startMs);
+    };
+
+    if (!useCache) return runHn();
+    const promise = runHn()
+      .then((res) => {
+        setCachedLinkResult(cacheKey, res);
+        return res;
+      })
+      .finally(() => {
+        inFlightLinkFetches.delete(cacheKey);
+      });
+    inFlightLinkFetches.set(cacheKey, promise);
+    return promise;
   }
 
-  const runFetch = async (): Promise<FetchThreadResult> => {
-    // 1. Reddit: never call Reddit's .json, RSS, or OAuth. Try Tavily Extract once as best effort.
-    if (isRedditHostname(currentUrl.hostname)) {
-      if (tavilyApiKey) {
+  // 3. Reddit route (Arctic Shift archive, never Reddit .json/RSS/OAuth)
+  if (route === 'reddit') {
+    const runReddit = async (): Promise<FetchThreadResult> => {
+      let targetUrl = currentUrl;
+      let postId = extractRedditPostId(currentUrl);
+
+      if (!postId && isRedditShareUrl(currentUrl)) {
+        const resolved = await resolveRedditShareLink(
+          currentUrl,
+          fetchFn,
+          dnsLookup,
+          deadlineMs,
+          startMs,
+        );
+        postId = resolved.postId;
+        targetUrl = resolved.resolvedUrl;
+      }
+
+      if (!postId) {
+        throw new LinkFetchError(REDDIT_ARCHIVE_ERROR_MESSAGE, 'REDDIT_ARCHIVE_FAILED', {
+          route: 'reddit',
+          step: 'classify',
+          durationMs: Date.now() - startMs,
+        });
+      }
+
+      const redditCacheKey = `reddit:${postId}`;
+      if (useCache) {
+        const cached = getCachedLinkResult(redditCacheKey);
+        if (cached) {
+          return resolveRedditMatureResult(
+            { ...cached, durationMs: Date.now() - startMs },
+            matureMode,
+          );
+        }
+      }
+
+      // Fetch post + comment tree from Arctic Shift (strictly 2 endpoints max)
+      const postEndpoint = `${ARCTIC_SHIFT_BASE_URL}/api/posts/ids?ids=${encodeURIComponent(postId)}`;
+      const commentsEndpoint = `${ARCTIC_SHIFT_BASE_URL}/api/comments/tree?link_id=t3_${encodeURIComponent(postId)}&limit=500`;
+
+      const [postRes, commentsRes] = await Promise.all([
+        fetchArcticJsonWithRetry(postEndpoint, fetchFn, deadlineMs),
+        fetchArcticJsonWithRetry(commentsEndpoint, fetchFn, deadlineMs),
+      ]);
+
+      const postDataArray =
+        postRes.json &&
+        typeof postRes.json === 'object' &&
+        Array.isArray((postRes.json as { data?: unknown[] }).data)
+          ? ((postRes.json as { data: ArcticShiftPost[] }).data ?? [])
+          : Array.isArray(postRes.json)
+            ? (postRes.json as ArcticShiftPost[])
+            : [];
+      const post = postDataArray[0] ?? null;
+
+      if (postRes.ok && post) {
+        const built = buildArcticShiftRedditText(post, commentsRes.ok ? commentsRes.json : null);
+        if (built.text.length >= 20) {
+          const images = [
+            ...extractRedditImagesFromPostData(post),
+            ...extractImageUrlsFromText(built.text),
+          ].slice(0, 6);
+          const rawVideos = [
+            ...extractRedditVideosFromPostData(post),
+            ...extractVideoUrlsFromText(built.text),
+          ].slice(0, 6);
+          const videos = await resolveRedditVideoAudioUrls(rawVideos, fetchFn);
+          const sourceNote = built.isNewThread
+            ? 'Source: reddit.com, read from a public archive · Scores may be incomplete for new threads.'
+            : 'Source: reddit.com, read from a public archive';
+
+          const archiveResult: FetchThreadResult = {
+            status: built.over18 && !matureMode ? 'needs_mature' : 'ok',
+            text: built.text,
+            sourceText: built.text,
+            title: built.title,
+            source: 'reddit.com',
+            sourceLabel: 'reddit.com',
+            over18: built.over18,
+            charCount: built.text.length,
+            images,
+            videos,
+            estimatedComments: estimateCommentCount(built.text),
+            route: 'reddit',
+            step: 'archive',
+            httpStatus: postRes.status,
+            durationMs: Date.now() - startMs,
+            isNewThread: built.isNewThread,
+            sourceNote,
+            postId,
+          };
+
+          if (useCache) {
+            setCachedLinkResult(redditCacheKey, archiveResult);
+          }
+          return resolveRedditMatureResult(archiveResult, matureMode);
+        }
+      }
+
+      // Archive failed: best-effort Tavily Extract once ONLY when Mature mode is OFF
+      let triedTavily = false;
+      if (!matureMode && tavilyApiKey && deadlineMs - Date.now() > 1_200) {
+        triedTavily = true;
         const tavilyText = await fetchViaTavilyExtract(
-          currentUrl.toString(),
+          targetUrl.toString(),
           tavilyApiKey,
           fetchFn,
+          { timeoutMs: getRemainingStepTimeout(deadlineMs) },
         );
-        if (tavilyText && looksLikeRedditPostWithComments(tavilyText)) {
-          const { text } = truncateThreadInput(tavilyText);
-          const clamped = text.slice(0, MAX_THREAD_CHARS);
+        if (
+          tavilyText &&
+          tavilyText.length >= REDDIT_MIN_TAVILY_CHARS &&
+          looksLikeRedditPostWithComments(tavilyText) &&
+          !hasRedditLoginOrAgeGateWording(tavilyText)
+        ) {
+          const clamped = truncateThreadInput(tavilyText).text.slice(0, MAX_THREAD_CHARS);
+          const titleLine =
+            clamped
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .find((l) => l.length > 0)
+              ?.replace(/^#+\s*/, '') || 'Reddit thread';
           const videos = await resolveRedditVideoAudioUrls(
             extractVideoUrlsFromText(clamped),
             fetchFn,
           );
-          return {
+          const tavilyResult: FetchThreadResult = {
+            status: 'ok',
+            text: clamped,
             sourceText: clamped,
-            sourceLabel: currentUrl.hostname.replace(/^www\./i, ''),
+            title: titleLine.slice(0, 160),
+            source: 'reddit.com',
+            sourceLabel: 'reddit.com',
+            over18: false,
             charCount: clamped.length,
             images: extractImageUrlsFromText(clamped),
             videos,
+            estimatedComments: estimateCommentCount(clamped),
+            route: 'reddit',
+            step: 'tavily',
+            durationMs: Date.now() - startMs,
+            postId,
           };
+          if (useCache) {
+            setCachedLinkResult(redditCacheKey, tavilyResult);
+          }
+          return tavilyResult;
         }
       }
-      throw new LinkFetchError(REDDIT_IMPORT_NEEDED_MESSAGE, 'REDDIT_IMPORT_NEEDED');
-    }
 
-    // 2. Hacker News: fetch public Algolia item JSON and flatten comments with depth & author.
-    if (isHackerNewsHostname(currentUrl.hostname)) {
-      const itemId = extractHackerNewsItemId(currentUrl);
-      if (!itemId) {
-        throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
-      }
-      return fetchHackerNewsThread(itemId, fetchFn);
-    }
+      throw new LinkFetchError(REDDIT_ARCHIVE_ERROR_MESSAGE, 'REDDIT_ARCHIVE_FAILED', {
+        route: 'reddit',
+        step: triedTavily ? 'tavily' : 'archive',
+        httpStatus: postRes.status ?? commentsRes.status,
+        durationMs: Date.now() - startMs,
+      });
+    };
 
-    // 3. Any other URL: direct SSRF-safe fetch + HTML extraction, retrying once with Tavily Extract.
+    return runReddit();
+  }
+
+  // 4. Generic URL route (completely isolated from Reddit archive & mature pre-checks)
+  const genericCacheKey = `generic:${currentUrl.toString()}`;
+  if (useCache) {
+    const cached = getCachedLinkResult(genericCacheKey);
+    if (cached) {
+      return { ...cached, durationMs: Date.now() - startMs };
+    }
+    const inflight = inFlightLinkFetches.get(genericCacheKey);
+    if (inflight) return inflight;
+  }
+
+  const runGeneric = async (): Promise<FetchThreadResult> => {
     let targetUrlStr = currentUrl.toString();
     let response: Response | null = null;
     let finalUrl = currentUrl;
     let directFetchFailed = false;
+    let lastHttpStatus: number | undefined;
+    let lastStep: LinkFetchStep = 'fetch';
 
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
       try {
         response = await fetchFn(targetUrlStr, {
           method: 'GET',
           redirect: 'manual',
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          signal: AbortSignal.timeout(getRemainingStepTimeout(deadlineMs)),
           headers: {
             'User-Agent': 'Mozilla/5.0 (compatible; Threadwise/1.0)',
             Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9',
           },
         });
+        lastHttpStatus = response.status;
       } catch {
         directFetchFailed = true;
         break;
@@ -1640,19 +2520,17 @@ export async function fetchAndExtractThreadFromUrl(
         try {
           nextUrlObj = new URL(location, targetUrlStr);
         } catch {
-          throw new LinkValidationError();
+          throw new LinkValidationError(INVALID_LINK_MESSAGE, {
+            route: 'generic',
+            step: 'fetch',
+            durationMs: Date.now() - startMs,
+          });
         }
-        finalUrl = await validateSafeHttpUrl(nextUrlObj.toString(), dnsLookup);
-        if (isRedditHostname(finalUrl.hostname)) {
-          throw new LinkFetchError(REDDIT_IMPORT_NEEDED_MESSAGE, 'REDDIT_IMPORT_NEEDED');
-        }
-        if (isHackerNewsHostname(finalUrl.hostname)) {
-          const redirectedHnId = extractHackerNewsItemId(finalUrl);
-          if (!redirectedHnId) {
-            throw new LinkFetchError(HN_LINK_ERROR_MESSAGE, 'HN_FETCH_FAILED');
-          }
-          return fetchHackerNewsThread(redirectedHnId, fetchFn);
-        }
+        finalUrl = await validateSafeHttpUrl(nextUrlObj.toString(), dnsLookup, {
+          route: 'generic',
+          timeoutMs: getRemainingStepTimeout(deadlineMs),
+          startMs,
+        });
         targetUrlStr = finalUrl.toString();
         continue;
       }
@@ -1661,10 +2539,12 @@ export async function fetchAndExtractThreadFromUrl(
     }
 
     let extracted = '';
+    let pageTitle = '';
     let images: ThreadImage[] = [];
     let videos: ThreadVideo[] = [];
 
     if (!directFetchFailed && response && response.ok) {
+      lastStep = 'extract';
       const bodyText = await readResponseWithLimit(response, MAX_RESPONSE_BYTES);
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       if (contentType.includes('text/plain')) {
@@ -1672,20 +2552,31 @@ export async function fetchAndExtractThreadFromUrl(
         images = extractImageUrlsFromText(bodyText);
         videos = extractVideoUrlsFromText(bodyText);
       } else {
+        pageTitle = extractHtmlTitle(bodyText);
         extracted = extractHtmlText(bodyText);
         images = extractHtmlImages(bodyText, finalUrl.toString());
         videos = extractHtmlVideos(bodyText, finalUrl.toString());
       }
     }
 
-    if (extracted.length < MIN_EXTRACTED_CHARS && tavilyApiKey) {
+    const wasDirectOkWithEmptyText =
+      !directFetchFailed &&
+      Boolean(response?.ok) &&
+      extracted.length < MIN_EXTRACTED_CHARS &&
+      videos.length === 0;
+
+    let attemptedTavily = false;
+    if (extracted.length < MIN_EXTRACTED_CHARS && tavilyApiKey && deadlineMs - Date.now() > 1_200) {
+      attemptedTavily = true;
       const tavilyText = await fetchViaTavilyExtract(
         finalUrl.toString(),
         tavilyApiKey,
         fetchFn,
+        { timeoutMs: getRemainingStepTimeout(deadlineMs) },
       );
       if (tavilyText && tavilyText.length > extracted.length) {
         extracted = tavilyText;
+        lastStep = 'tavily';
         if (images.length === 0) {
           images = extractImageUrlsFromText(tavilyText);
         }
@@ -1701,35 +2592,114 @@ export async function fetchAndExtractThreadFromUrl(
     const hasEnoughContent =
       extracted.length >= MIN_EXTRACTED_CHARS ||
       (extracted.length > 0 && videos.length > 0);
+
     if (!hasEnoughContent) {
-      throw new LinkFetchError(DEFAULT_LINK_ERROR_MESSAGE, 'LINK_FETCH_FAILED');
+      const durationMs = Date.now() - startMs;
+
+      if (
+        lastHttpStatus === 401 ||
+        lastHttpStatus === 403 ||
+        lastHttpStatus === 429
+      ) {
+        if (extracted && looksLikeGenericLoginOrAgeWall(extracted, lastHttpStatus)) {
+          throw new LinkFetchError(LOGIN_OR_AGE_WALL_MESSAGE, 'LOGIN_OR_AGE_WALL', {
+            route: 'generic',
+            step: 'fetch',
+            httpStatus: lastHttpStatus,
+            durationMs,
+          });
+        }
+        throw new LinkFetchError(SITE_REFUSED_MESSAGE, 'SITE_REFUSED', {
+          route: 'generic',
+          step: 'fetch',
+          httpStatus: lastHttpStatus,
+          durationMs,
+        });
+      }
+
+      if (extracted && looksLikeGenericLoginOrAgeWall(extracted, lastHttpStatus)) {
+        throw new LinkFetchError(LOGIN_OR_AGE_WALL_MESSAGE, 'LOGIN_OR_AGE_WALL', {
+          route: 'generic',
+          step: 'extract',
+          httpStatus: lastHttpStatus,
+          durationMs,
+        });
+      }
+
+      if (wasDirectOkWithEmptyText) {
+        throw new LinkFetchError(EMPTY_EXTRACTION_MESSAGE, 'EMPTY_EXTRACTION', {
+          route: 'generic',
+          step: attemptedTavily ? 'tavily' : 'extract',
+          httpStatus: lastHttpStatus,
+          durationMs,
+        });
+      }
+
+      throw new LinkFetchError(DEFAULT_LINK_ERROR_MESSAGE, 'LINK_FETCH_FAILED', {
+        route: 'generic',
+        step: attemptedTavily ? 'tavily' : lastStep,
+        httpStatus: lastHttpStatus,
+        durationMs,
+      });
     }
 
     const { text } = truncateThreadInput(extracted);
     const clamped = text.slice(0, MAX_THREAD_CHARS);
+    const sourceHost = finalUrl.hostname.replace(/^www\./i, '');
+    const inferredTitle =
+      pageTitle ||
+      clamped
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.length > 0)
+        ?.slice(0, 140) ||
+      sourceHost;
 
     return {
+      status: 'ok',
+      text: clamped,
       sourceText: clamped,
-      sourceLabel: finalUrl.hostname.replace(/^www\./i, ''),
+      title: inferredTitle,
+      source: sourceHost,
+      sourceLabel: sourceHost,
+      over18: false,
       charCount: clamped.length,
       images,
       videos,
+      estimatedComments: estimateCommentCount(clamped),
+      route: 'generic',
+      step: lastStep,
+      httpStatus: lastHttpStatus,
+      durationMs: Date.now() - startMs,
     };
   };
 
   if (!useCache) {
-    return runFetch();
+    return runGeneric();
   }
 
-  const promise = runFetch()
+  const promise = runGeneric()
     .then((result) => {
-      setCachedLinkResult(cacheKey, result);
+      setCachedLinkResult(genericCacheKey, result);
       return result;
     })
     .finally(() => {
-      inFlightLinkFetches.delete(cacheKey);
+      inFlightLinkFetches.delete(genericCacheKey);
     });
 
-  inFlightLinkFetches.set(cacheKey, promise);
+  inFlightLinkFetches.set(genericCacheKey, promise);
   return promise;
+}
+
+export async function fetchAndExtractThreadFromUrl(
+  rawUrl: string,
+  deps?: {
+    fetchFn?: typeof fetch;
+    dnsLookup?: DnsLookupFn;
+    tavilyApiKey?: string | null;
+    skipCache?: boolean;
+    matureMode?: boolean;
+  },
+): Promise<FetchThreadResult> {
+  return routeLink(rawUrl, deps?.matureMode ?? false, deps);
 }

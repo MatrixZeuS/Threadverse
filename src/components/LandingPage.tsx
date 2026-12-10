@@ -1220,11 +1220,16 @@ export function LandingPage({ onNavigateToApp }: LandingPageProps) {
 
       {/* QUIET FOOTER */}
       <footer ref={footerRef} className="bg-[#FAF9F7] text-[#4B5563] border-t border-[#E5E7EB]">
-        <div className="max-w-[1060px] mx-auto px-5 sm:px-8 py-8 flex flex-wrap items-center justify-between gap-4 text-[13.5px]">
-          <div className="flex items-center gap-2.5">
-            <ThreadwiseLogoMark className="w-7 h-7" variant="dark" />
-            <span className="font-semibold text-[#111827]">Threadwise</span>
-            <span className="text-[#6B7280]">· Skip to the answer, keep the sources.</span>
+        <div className="max-w-[1060px] mx-auto px-5 sm:px-8 py-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-[13.5px]">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2.5">
+              <ThreadwiseLogoMark className="w-7 h-7" variant="dark" />
+              <span className="font-semibold text-[#111827]">Threadwise</span>
+              <span className="text-[#6B7280]">· Skip to the answer, keep the sources.</span>
+            </div>
+            <p className="text-[12.5px] text-[#6B7280]">
+              Reddit links are read through a public archive, so the post ID is sent to that service.
+            </p>
           </div>
 
           <a
@@ -1233,7 +1238,7 @@ export function LandingPage({ onNavigateToApp }: LandingPageProps) {
               e.preventDefault();
               handleOpenWorkspace();
             }}
-            className="font-medium text-[#111827] hover:text-[#F25C1A] transition-colors"
+            className="font-medium text-[#111827] hover:text-[#F25C1A] transition-colors shrink-0"
           >
             Open /app
           </a>

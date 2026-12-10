@@ -9,10 +9,13 @@ const HISTORY_KEY = 'threadwise_history_v1';
 const THEME_KEY = 'threadwise_theme_v1';
 const BOOKMARKS_KEY = 'threadwise_bookmarks_v1';
 const SEARCH_HISTORY_KEY = 'threadwise_search_history_v1';
+const ADULT_CONFIRM_KEY = 'threadwise_adult_confirm_v1';
+const MATURE_MODE_KEY = 'threadwise_mature_mode_v1';
 
 export const MAX_HISTORY_ITEMS = 10;
 export const MAX_BOOKMARKS = 50;
 export const MAX_SEARCH_HISTORY = 15;
+export const ADULT_CONFIRM_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -34,6 +37,72 @@ function getBrowserStorage(override?: StorageLike | null): StorageLike | null {
   return null;
 }
 
+export function hasValidAdultConfirmation(
+  now: number = Date.now(),
+  storage?: StorageLike | null,
+): boolean {
+  const store = getBrowserStorage(storage);
+  if (!store) return false;
+  try {
+    const raw = store.getItem(ADULT_CONFIRM_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { confirmedAt?: unknown };
+    const confirmedAt = parsed?.confirmedAt;
+    if (
+      typeof confirmedAt === 'number' &&
+      Number.isFinite(confirmedAt) &&
+      now >= confirmedAt &&
+      now - confirmedAt < ADULT_CONFIRM_TTL_MS
+    ) {
+      return true;
+    }
+    store.removeItem(ADULT_CONFIRM_KEY);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function saveAdultConfirmation(
+  now: number = Date.now(),
+  storage?: StorageLike | null,
+): void {
+  const store = getBrowserStorage(storage);
+  if (!store) return;
+  try {
+    store.setItem(ADULT_CONFIRM_KEY, JSON.stringify({ confirmedAt: now }));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadMatureModeEnabled(storage?: StorageLike | null): boolean {
+  const store = getBrowserStorage(storage);
+  if (!store) return false;
+  try {
+    return store.getItem(MATURE_MODE_KEY) === '1' && hasValidAdultConfirmation(Date.now(), store);
+  } catch {
+    return false;
+  }
+}
+
+export function saveMatureModeEnabled(
+  enabled: boolean,
+  storage?: StorageLike | null,
+): void {
+  const store = getBrowserStorage(storage);
+  if (!store) return;
+  try {
+    if (enabled) {
+      store.setItem(MATURE_MODE_KEY, '1');
+    } else {
+      store.removeItem(MATURE_MODE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function loadHistory(storage?: StorageLike | null): HistoryEntry[] {
   const store = getBrowserStorage(storage);
   if (!store) return [];
@@ -44,6 +113,8 @@ export function loadHistory(storage?: StorageLike | null): HistoryEntry[] {
     if (!Array.isArray(parsed)) return [];
     return parsed.slice(0, MAX_HISTORY_ITEMS).map((entry: HistoryEntry) => ({
       ...entry,
+      sourceNote: typeof entry.sourceNote === 'string' ? entry.sourceNote : undefined,
+      isMature: typeof entry.isMature === 'boolean' ? entry.isMature : undefined,
       notes: typeof entry.notes === 'string' ? entry.notes : '',
       result: {
         ...entry.result,

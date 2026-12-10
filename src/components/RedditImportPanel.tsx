@@ -5,9 +5,14 @@ import { buildBookmarkletHref } from '../utils/bookmarklet';
 interface RedditImportPanelProps {
   threadUrl?: string | null;
   onSwitchToText: () => void;
+  compact?: boolean;
 }
 
-export function RedditImportPanel({ threadUrl, onSwitchToText }: RedditImportPanelProps) {
+export function RedditImportPanel({
+  threadUrl,
+  onSwitchToText,
+  compact = false,
+}: RedditImportPanelProps) {
   const bookmarkletRef = useRef<HTMLAnchorElement | null>(null);
   const [dragHintShown, setDragHintShown] = useState(false);
 
@@ -20,16 +25,19 @@ export function RedditImportPanel({ threadUrl, onSwitchToText }: RedditImportPan
   return (
     <section
       aria-label="Import Reddit thread"
-      className="mb-3 rounded-xl border border-[#DCE2E7] dark:border-white/[0.1] bg-[#FFFFFF] dark:bg-[#141416] p-4 sm:p-5 space-y-4"
+      className={
+        compact
+          ? 'pt-3 space-y-3.5'
+          : 'mb-3 rounded-xl border border-[#DCE2E7] dark:border-white/[0.1] bg-[#FFFFFF] dark:bg-[#141416] p-4 sm:p-5 space-y-4'
+      }
     >
-      <div>
-        <h3 className="text-[15px] font-semibold text-[#0F1419] dark:text-[#F2F2F3]">
-          Reddit blocks servers from reading its pages.
-        </h3>
-        <p className="mt-1 text-[13.5px] text-[#4B5563] dark:text-[#9BA6B2]">
-          Two quick ways to bring this thread in:
-        </p>
-      </div>
+      {!compact && (
+        <div>
+          <h3 className="text-[15px] font-semibold text-[#0F1419] dark:text-[#F2F2F3]">
+            Two quick ways to bring this thread in:
+          </h3>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
         {/* Option A: Send from your browser */}

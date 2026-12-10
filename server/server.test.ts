@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
   clearLinkCacheForTests,
+  classifyUrl,
+  classifyUrlHostname,
   DEFAULT_LINK_ERROR_MESSAGE,
+  discardHeldMatureThread,
+  DNS_FAILURE_MESSAGE,
+  EMPTY_EXTRACTION_MESSAGE,
   extractAudioUrlFromDashMpd,
   extractHackerNewsItemId,
   extractHtmlImages,
@@ -16,13 +21,19 @@ import {
   extractRedditVideosFromPostData,
   fetchAndExtractThreadFromUrl,
   flattenHackerNewsItem,
+  getHeldMatureThread,
   HN_LINK_ERROR_MESSAGE,
+  holdMatureThread,
   isBlockedIp,
   LinkFetchError,
   LinkValidationError,
+  LOGIN_OR_AGE_WALL_MESSAGE,
   looksLikeRedditPostWithComments,
-  REDDIT_IMPORT_NEEDED_MESSAGE,
+  REDDIT_ARCHIVE_ERROR_MESSAGE,
+  REDDIT_SHARE_LINK_MESSAGE,
   resolveRedditVideoAudioUrls,
+  routeLink,
+  SITE_REFUSED_MESSAGE,
   validateSafeHttpUrl,
 } from '../server/linkFetcher.ts';
 import {
@@ -30,6 +41,13 @@ import {
   RateLimiter,
   SEARCHES_PER_HOUR,
 } from '../server/rateLimiter.ts';
+import {
+  BlockedReason,
+  FinishReason,
+  HarmBlockThreshold,
+  HarmCategory,
+  HarmProbability,
+} from '@google/genai';
 import {
   AiServiceError,
   askFollowUpServer,
@@ -42,17 +60,25 @@ import {
   createOpenRouterSearchCaller,
   createServerModelCaller,
   DEFAULT_GEMINI_MODEL,
+  DEFAULT_GEMINI_SAFETY_SETTINGS,
   DEFAULT_GROQ_BASE_URL,
   DEFAULT_GROQ_MODEL,
+  DEFAULT_NVIDIA_BASE_URL,
   DEFAULT_NVIDIA_MODEL,
   DEFAULT_OPENROUTER_BASE_URL,
   DEFAULT_OPENROUTER_MODEL,
+  extractGeminiResponseTextOrThrow,
   FALLBACK_GEMINI_MODEL,
   FAST_BACKUP_NVIDIA_MODEL,
   fetchTavilySearch,
+  FREE_OPENROUTER_MODEL,
   hasAnySearchProvider,
+  isExplicitMatureContent,
   LAST_RESORT_GROQ_MODEL,
+  MATURE_CONTENT_ERROR_MESSAGE,
+  normalizeOpenRouterModel,
   readServerAiConfig,
+  sanitizeApiKey,
   SEARCH_MONTHLY_LIMIT_MESSAGE,
   SEARCH_NO_RESULTS_MESSAGE,
   summarizeThreadServer,
@@ -223,7 +249,19 @@ test('Hacker News URL routing fetches Algolia item JSON, flattens nested comment
   );
 });
 
-test('Reddit links never hit Reddit .json/RSS/OAuth, try Tavily Extract once as best effort, and otherwise signal REDDIT_IMPORT_NEEDED', async () => {
+test('classifyUrlHostname isolates Reddit, Hacker News, and arbitrary generic domains strictly by exact hostname', () => {
+  assert.equal(classifyUrl('https://www.reddit.com/r/x/comments/abc/t/'), 'reddit');
+  assert.equal(classifyUrl('https://redd.it/abc'), 'reddit');
+  assert.equal(classifyUrl('https://old.reddit.com/r/pics/comments/abc/'), 'reddit');
+  assert.equal(classifyUrl('https://news.ycombinator.com/item?id=1'), 'hackernews');
+  assert.equal(classifyUrl('https://en.wikipedia.org/wiki/Chair'), 'generic');
+  assert.equal(classifyUrl('https://notreddit.com/'), 'generic');
+  assert.equal(classifyUrl('https://reddit.com.evil.com/'), 'generic');
+  assert.equal(classifyUrlHostname('SUBREDDIT.REDDIT.COM'), 'generic');
+});
+
+test('Reddit links route to Arctic Shift archive, sort top comments by score, flag <48h threads, and gate over_18 cleanly', async () => {
+  clearLinkCacheForTests();
   assert.equal(
     extractRedditPostId(
       new URL('https://www.reddit.com/r/LaptopDealsIndia/comments/1yftdhn/pulled_the_trigger/'),
@@ -232,58 +270,268 @@ test('Reddit links never hit Reddit .json/RSS/OAuth, try Tavily Extract once as 
   );
   assert.equal(extractRedditPostId(new URL('https://redd.it/1yftdhn')), '1yftdhn');
 
-  const calledUrlsNoKey: string[] = [];
+  const calledUrls: string[] = [];
+  const oldTimestampSec = Math.floor(Date.now() / 1000) - 5 * 24 * 3600;
+  const arcticFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    calledUrls.push(url);
+    assert.equal(new URL(url).hostname, 'arctic-shift.photon-reddit.com');
+    if (url.includes('/api/posts/ids')) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: '1yftdhn',
+              title: 'Steelcase Leap v2 long-term review',
+              author: 'chair_fan',
+              subreddit: 'BuyItForLife',
+              selftext: 'Bought a refurbished model 4 years ago and still daily driving it.',
+              over_18: false,
+              created_utc: oldTimestampSec,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes('/api/comments/tree')) {
+      assert.match(url, /link_id=t3_1yftdhn&limit=500/);
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              author: 'low_score',
+              body: 'Check the armpads.',
+              score: 12,
+              replies: [],
+            },
+            {
+              author: '[deleted]',
+              body: '[deleted]',
+              score: 99,
+              replies: [],
+            },
+            {
+              author: 'top_commenter',
+              body: 'Replacing the gas cylinder takes ten minutes.',
+              score: 145,
+              replies: [
+                {
+                  author: 'reply_one',
+                  body: 'Level 1 reply',
+                  score: 30,
+                  replies: [
+                    {
+                      author: 'reply_two',
+                      body: 'Level 2 reply',
+                      score: 10,
+                      replies: [
+                        {
+                          author: 'reply_three',
+                          body: 'Level 3 reply',
+                          score: 5,
+                          replies: [
+                            {
+                              author: 'reply_four',
+                              body: 'Level 4 reply capped at depth 3',
+                              score: 2,
+                              replies: [],
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const normalRes = await routeLink(
+    'https://www.reddit.com/r/BuyItForLife/comments/1yftdhn/steelcase_leap/',
+    false,
+    { fetchFn: arcticFetch, dnsLookup: PUBLIC_DNS },
+  );
+  assert.equal(calledUrls.length, 2);
+  assert.equal(normalRes.status, 'ok');
+  assert.equal(normalRes.route, 'reddit');
+  assert.equal(normalRes.step, 'archive');
+  assert.equal(normalRes.source, 'reddit.com');
+  assert.equal(normalRes.sourceNote, 'Source: reddit.com, read from a public archive');
+  // Higher score top comment appears before lower score
+  const topIdx = normalRes.text.indexOf('- (145 pts) u/top_commenter:');
+  const lowIdx = normalRes.text.indexOf('- (12 pts) u/low_score:');
+  assert.ok(topIdx > -1 && lowIdx > topIdx);
+  assert.equal(normalRes.text.includes('[deleted]'), false);
+  // Depth capped at 3 (6 spaces max indent)
+  assert.match(normalRes.text, /^      - \(5 pts\) u\/reply_three:/m);
+  assert.match(normalRes.text, /^      - \(2 pts\) u\/reply_four:/m);
+
+  // Fresh (<48h) over_18 thread adds incomplete-scores note and returns needs_mature when matureMode is OFF
+  const freshNsfwFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('/api/posts/ids')) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: 'nsfw99',
+              title: 'Fresh over 18 medical discussion',
+              author: 'doc_user',
+              subreddit: 'AskDocs',
+              selftext: 'Detailed question about recovery after surgery.',
+              over_18: true,
+              created_utc: Math.floor(Date.now() / 1000) - 3600,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ data: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const blockedRes = await routeLink(
+    'https://www.reddit.com/r/AskDocs/comments/nsfw99/recovery/',
+    false,
+    { fetchFn: freshNsfwFetch, dnsLookup: PUBLIC_DNS },
+  );
+  assert.equal(blockedRes.status, 'needs_mature');
+  assert.equal(blockedRes.over18, true);
+  assert.equal(
+    blockedRes.sourceNote,
+    'Source: reddit.com, read from a public archive · Scores may be incomplete for new threads.',
+  );
+
+  const allowedRes = await routeLink(
+    'https://www.reddit.com/r/AskDocs/comments/nsfw99/recovery/',
+    true,
+    { fetchFn: freshNsfwFetch, dnsLookup: PUBLIC_DNS },
+  );
+  assert.equal(allowedRes.status, 'ok');
+  assert.equal(allowedRes.over18, true);
+});
+
+test('Reddit share links resolve redirects server-side or fail cleanly, and missing archive threads try Tavily once only when matureMode is OFF', async () => {
+  clearLinkCacheForTests();
+
+  // Share link resolves 302 -> /comments/<id>/ then hits Arctic Shift
+  const shareResolveFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url === 'https://www.reddit.com/r/gadgets/s/shareCode123') {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: 'https://www.reddit.com/r/gadgets/comments/resolved1/best_dac/',
+        },
+      });
+    }
+    if (url.includes('/api/posts/ids?ids=resolved1')) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: 'resolved1',
+              title: 'Best desktop DAC under $150',
+              author: 'audio_nerd',
+              subreddit: 'gadgets',
+              selftext: 'Comparing Topping and Schiit entries.',
+              over_18: false,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ data: [] }), { status: 200 });
+  };
+
+  const shareOk = await routeLink(
+    'https://www.reddit.com/r/gadgets/s/shareCode123',
+    false,
+    { fetchFn: shareResolveFetch, dnsLookup: PUBLIC_DNS },
+  );
+  assert.equal(shareOk.status, 'ok');
+  assert.match(shareOk.title, /Best desktop DAC/);
+
+  // Unresolvable share link shows exact share-link instruction
   await assert.rejects(
     () =>
-      fetchAndExtractThreadFromUrl(
-        'https://www.reddit.com/r/LaptopDealsIndia/comments/1yftdhn/pulled_the_trigger/',
-        {
-          fetchFn: async (input) => {
-            calledUrlsNoKey.push(String(input));
-            return new Response('', { status: 200 });
-          },
-          dnsLookup: PUBLIC_DNS,
-          tavilyApiKey: '',
-        },
-      ),
+      routeLink('https://www.reddit.com/r/gadgets/s/brokenShare', false, {
+        fetchFn: async () => new Response('Forbidden', { status: 403 }),
+        dnsLookup: PUBLIC_DNS,
+      }),
     (err: unknown) =>
       err instanceof LinkFetchError &&
-      err.code === 'REDDIT_IMPORT_NEEDED' &&
-      err.message === REDDIT_IMPORT_NEEDED_MESSAGE,
+      err.code === 'REDDIT_SHARE_LINK' &&
+      err.message === REDDIT_SHARE_LINK_MESSAGE,
   );
-  assert.deepEqual(calledUrlsNoKey, []);
 
-  // Thin Tavily Extract (< 800 chars or block banner) triggers REDDIT_IMPORT_NEEDED and only calls Tavily once
-  const thinTavilyCalls: string[] = [];
+  // Archive missing: Mature ON skips Tavily completely
+  let tavilyCalledWhenMature = false;
   await assert.rejects(
     () =>
-      fetchAndExtractThreadFromUrl(
-        'https://old.reddit.com/r/BuyItForLife/comments/abc123/chair_thread/',
-        {
-          fetchFn: async (input) => {
-            thinTavilyCalls.push(String(input));
+      routeLink('https://www.reddit.com/r/pics/comments/miss99/test/', true, {
+        fetchFn: async (input) => {
+          const url = String(input);
+          if (url === 'https://api.tavily.com/extract') tavilyCalledWhenMature = true;
+          return new Response(JSON.stringify({ data: [] }), { status: 200 });
+        },
+        dnsLookup: PUBLIC_DNS,
+        tavilyApiKey: 'tvly-test',
+      }),
+    (err: unknown) =>
+      err instanceof LinkFetchError &&
+      err.code === 'REDDIT_ARCHIVE_FAILED' &&
+      err.message === REDDIT_ARCHIVE_ERROR_MESSAGE,
+  );
+  assert.equal(tavilyCalledWhenMature, false);
+
+  // Archive missing + Mature OFF: rejects Tavily output containing age-gate wording ("log in")
+  await assert.rejects(
+    () =>
+      routeLink('https://www.reddit.com/r/pics/comments/miss88/test/', false, {
+        fetchFn: async (input) => {
+          const url = String(input);
+          if (url === 'https://api.tavily.com/extract') {
             return new Response(
               JSON.stringify({
                 results: [
                   {
-                    raw_content: 'Whoa there, pardner! Please wait a moment and log in or sign up.',
+                    raw_content: [
+                      'Thread title about gear',
+                      'u/poster · r/pics · 45 comments',
+                      '- (40 pts) u/user1: Log in to view all replies in this long discussion thread that easily clears eight hundred characters when padded with realistic advice about durability and repairs over several years.',
+                      '- (22 pts) u/user2: Additional practical comment discussing hardware maintenance, replacement parts, warranties, and user tips so the total character count stays well past 800 characters.',
+                      '- (18 pts) u/user3: Extra commentary explaining warranty repairs and long-term durability across multiple model revisions and hardware generations.',
+                      '- (14 pts) u/user4: Final detailed comparison between aluminum frames and molded plastic housings under everyday home office use.',
+                    ].join('\n'),
                   },
                 ],
               }),
-              { status: 200, headers: { 'content-type': 'application/json' } },
+              { status: 200 },
             );
-          },
-          dnsLookup: PUBLIC_DNS,
-          tavilyApiKey: 'tvly-test',
+          }
+          return new Response(JSON.stringify({ data: [] }), { status: 200 });
         },
-      ),
+        dnsLookup: PUBLIC_DNS,
+        tavilyApiKey: 'tvly-test',
+      }),
     (err: unknown) =>
-      err instanceof LinkFetchError && err.code === 'REDDIT_IMPORT_NEEDED',
+      err instanceof LinkFetchError && err.code === 'REDDIT_ARCHIVE_FAILED',
   );
-  assert.deepEqual(thinTavilyCalls, ['https://api.tavily.com/extract']);
 
-  // Rich Tavily Extract >= 800 chars looking like a post with comments succeeds
-  const richRedditThread = [
+  // Archive missing + Mature OFF: clean rich Tavily output succeeds
+  const cleanThread = [
     'Best ergonomic chair under $250 for tall people?',
     'u/tall_coder · r/BuyItForLife · 64 comments',
     '- (88 pts) u/mesh_fan: Look for a used Steelcase Amia locally around $180 to $220. The seat pan adjusts cleanly for longer legs.',
@@ -291,26 +539,92 @@ test('Reddit links never hit Reddit .json/RSS/OAuth, try Tavily Extract once as 
     '- (27 pts) u/budget_buyer: If you want brand new under $200, the Clatina Mellet has surprisingly solid tilt tension and armrests that do not wobble.',
     '- (19 pts) u/office_finder: Check university surplus auctions or corporate liquidation warehouses near major cities before paying retail prices.',
     '- (14 pts) u/tall_coder: Thanks everyone! Found an Amia in great condition on marketplace for $195 and picking it up tomorrow morning.',
-    '- (11 pts) u/mesh_fan: Make sure the gas cylinder holds height steadily when you sit down before handing over cash.',
+    '- (11 pts) u/mesh_fan: Make sure the gas cylinder holds height steadily when you sit down before handing over cash and test the tilt lock.',
   ].join('\n');
-  assert.equal(looksLikeRedditPostWithComments(richRedditThread), true);
+  assert.equal(looksLikeRedditPostWithComments(cleanThread), true);
 
-  const richRes = await fetchAndExtractThreadFromUrl(
+  const tavilyOk = await routeLink(
     'https://www.reddit.com/r/BuyItForLife/comments/abc123/chair_thread/',
+    false,
     {
       fetchFn: async (input) => {
-        assert.equal(String(input), 'https://api.tavily.com/extract');
-        return new Response(
-          JSON.stringify({ results: [{ raw_content: richRedditThread }] }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
+        const url = String(input);
+        if (url === 'https://api.tavily.com/extract') {
+          return new Response(
+            JSON.stringify({ results: [{ raw_content: cleanThread }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
       },
       dnsLookup: PUBLIC_DNS,
       tavilyApiKey: 'tvly-test',
     },
   );
-  assert.equal(richRes.sourceLabel, 'reddit.com');
-  assert.match(richRes.sourceText, /Steelcase Amia/);
+  assert.equal(tavilyOk.status, 'ok');
+  assert.equal(tavilyOk.step, 'tavily');
+  assert.match(tavilyOk.text, /Steelcase Amia/);
+});
+
+test('Generic route returns specific failures for DNS failure, 401/403/429 refusals, login/age walls, and empty 2xx HTML', async () => {
+  await assert.rejects(
+    () =>
+      routeLink('https://nonexistent.invalid/article', false, {
+        dnsLookup: async () => {
+          throw new Error('ENOTFOUND');
+        },
+      }),
+    (err: unknown) =>
+      err instanceof LinkFetchError &&
+      err.code === 'DNS_FAILED' &&
+      err.step === 'dns' &&
+      err.message === DNS_FAILURE_MESSAGE,
+  );
+
+  await assert.rejects(
+    () =>
+      routeLink('https://blocked-site.example/post', false, {
+        fetchFn: async () => new Response('Access Denied', { status: 403 }),
+        dnsLookup: PUBLIC_DNS,
+      }),
+    (err: unknown) =>
+      err instanceof LinkFetchError &&
+      err.code === 'SITE_REFUSED' &&
+      err.httpStatus === 403 &&
+      err.message === SITE_REFUSED_MESSAGE,
+  );
+
+  await assert.rejects(
+    () =>
+      routeLink('https://gated-site.example/post', false, {
+        fetchFn: async () =>
+          new Response('<html><body><p>Please sign in to continue reading this article.</p></body></html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+        dnsLookup: PUBLIC_DNS,
+      }),
+    (err: unknown) =>
+      err instanceof LinkFetchError &&
+      err.code === 'LOGIN_OR_AGE_WALL' &&
+      err.message === LOGIN_OR_AGE_WALL_MESSAGE,
+  );
+
+  await assert.rejects(
+    () =>
+      routeLink('https://empty-spa.example/app', false, {
+        fetchFn: async () =>
+          new Response('<html><body><div id="app"></div></body></html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+        dnsLookup: PUBLIC_DNS,
+      }),
+    (err: unknown) =>
+      err instanceof LinkFetchError &&
+      err.code === 'EMPTY_EXTRACTION' &&
+      err.message === EMPTY_EXTRACTION_MESSAGE,
+  );
 });
 
 test('Generic URL retries once with Tavily Extract when direct fetch fails or is thin, and caches successful link imports for 1 hour', async () => {
@@ -366,11 +680,24 @@ test('Generic URL retries once with Tavily Extract when direct fetch fails or is
   assert.equal(seenUrls.length, 2);
   clearLinkCacheForTests();
 
-  // Double failure returns the calm specific fallback message
+  // 403 returns SITE_REFUSED even if Tavily key is present and returns nothing; 500 falls back to LINK_FETCH_FAILED
   await assert.rejects(
     () =>
-      fetchAndExtractThreadFromUrl('https://blocked.example.com/post', {
+      fetchAndExtractThreadFromUrl('https://blocked.example/post', {
         fetchFn: async () => new Response('Forbidden', { status: 403 }),
+        dnsLookup: PUBLIC_DNS,
+        tavilyApiKey: 'tvly-test',
+      }),
+    (err: unknown) =>
+      err instanceof LinkFetchError &&
+      err.code === 'SITE_REFUSED' &&
+      err.message === SITE_REFUSED_MESSAGE,
+  );
+
+  await assert.rejects(
+    () =>
+      fetchAndExtractThreadFromUrl('https://broken.example/post', {
+        fetchFn: async () => new Response('Server error', { status: 500 }),
         dnsLookup: PUBLIC_DNS,
         tavilyApiKey: 'tvly-test',
       }),
@@ -938,24 +1265,26 @@ test('Express app rejects cross-origin API requests with 403 and unconfigured se
     });
     assert.equal(prefetchEmpty.status, 400);
 
-    // /api/prefetch returns 422 REDDIT_IMPORT_NEEDED for Reddit links when Tavily isn't configured
-    const prefetchReddit = await fetch(`${base}/api/prefetch`, {
+    // /api/fetch-link rejects private SSRF URLs cleanly with diagnostic route/step metadata
+    const fetchLinkBlocked = await fetch(`${base}/api/fetch-link`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Origin: base,
       },
       body: JSON.stringify({
-        url: 'https://www.reddit.com/r/BuyItForLife/comments/abc123/chair_thread/',
+        url: 'http://127.0.0.1/latest/meta-data',
       }),
     });
-    assert.equal(prefetchReddit.status, 422);
-    const prefetchRedditJson = (await prefetchReddit.json()) as {
+    assert.equal(fetchLinkBlocked.status, 400);
+    const fetchLinkBlockedJson = (await fetchLinkBlocked.json()) as {
       error?: string;
-      code?: string;
+      route?: string;
+      step?: string;
     };
-    assert.equal(prefetchRedditJson.code, 'REDDIT_IMPORT_NEEDED');
-    assert.equal(prefetchRedditJson.error, REDDIT_IMPORT_NEEDED_MESSAGE);
+    assert.equal(fetchLinkBlockedJson.route, 'generic');
+    assert.equal(fetchLinkBlockedJson.step, 'classify');
+    assert.ok(fetchLinkBlockedJson.error);
 
     // /api/search rejects cross-origin, empty queries, and unconfigured keys
     const searchCors = await fetch(`${base}/api/search`, {
@@ -2131,3 +2460,542 @@ test('handleVercelApiRequest preserves pre-parsed req.body, normalizes fallback 
     }
   }
 });
+
+test('isExplicitMatureContent allows normal slang, profanity, relationship talk, medical/age discussions and only blocks explicit 18+ adult material', () => {
+  const normalThreads = [
+    'Found it interesting af, girls riding plane in TwentiesIndia — comments debating aviation careers.',
+    'That billing bug was such a shitty move by the vendor, fuck their renewal pricing.',
+    'Dating advice: I am 24M and she is 23F, should we talk about moving in together?',
+    '18+ music festival entry rules and wristband ID checks at the gate.',
+    'Support thread on breast cancer screening and biopsy recovery timelines.',
+    '[NSFW] Funny meme about rage-quitting an enterprise Java migration on Friday.',
+    'Heated debate over cockpit ergonomics and airline safety regulations.',
+  ];
+
+  for (const sample of normalThreads) {
+    assert.equal(isExplicitMatureContent(sample), false, `Expected normal content to pass: ${sample}`);
+  }
+
+  const explicitThreads = [
+    'Check out this link https://www.pornhub.com/view_video.php?viewkey=ph123456',
+    'Where can I watch free porn videos and hardcore pornography tonight?',
+    'Explicit adult thread discussing blowjob and cumshot techniques in detail.',
+  ];
+
+  for (const sample of explicitThreads) {
+    assert.equal(isExplicitMatureContent(sample), true, `Expected explicit 18+ content to block: ${sample}`);
+  }
+});
+
+test('DEFAULT_GEMINI_SAFETY_SETTINGS relaxes non-sexual categories and extractGeminiResponseTextOrThrow only throws 422 MATURE_CONTENT_BLOCKED on explicit sexual blocks', async () => {
+  assert.deepEqual(DEFAULT_GEMINI_SAFETY_SETTINGS, [
+    { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+    { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
+    { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+    { category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH },
+  ]);
+
+  // Normal response passes through even if low safety ratings exist
+  assert.equal(
+    extractGeminiResponseTextOrThrow({
+      text: '{"title":"Normal"}',
+      candidates: [
+        {
+          finishReason: FinishReason.STOP,
+          safetyRatings: [
+            {
+              category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+              probability: HarmProbability.NEGLIGIBLE,
+              blocked: false,
+            },
+          ],
+        },
+      ],
+    }),
+    '{"title":"Normal"}',
+  );
+
+  // Sexually explicit high block throws non-fallback 422 MATURE_CONTENT_BLOCKED
+  assert.throws(
+    () =>
+      extractGeminiResponseTextOrThrow({
+        text: undefined,
+        promptFeedback: {
+          blockReason: BlockedReason.SAFETY,
+          safetyRatings: [
+            {
+              category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+              probability: HarmProbability.HIGH,
+              blocked: true,
+            },
+          ],
+        },
+      }),
+    (err: unknown) =>
+      err instanceof AiServiceError &&
+      err.statusCode === 422 &&
+      err.code === 'MATURE_CONTENT_BLOCKED' &&
+      err.isFallbackEligible === false &&
+      err.message === MATURE_CONTENT_ERROR_MESSAGE,
+  );
+
+  // Non-explicit empty SAFETY response returns undefined so fallback providers still run
+  assert.equal(
+    extractGeminiResponseTextOrThrow({
+      text: undefined,
+      candidates: [
+        {
+          finishReason: FinishReason.SAFETY,
+          safetyRatings: [
+            {
+              category: HarmCategory.HARM_CATEGORY_HARASSMENT,
+              probability: HarmProbability.MEDIUM,
+              blocked: true,
+            },
+          ],
+        },
+      ],
+    }),
+    undefined,
+  );
+
+  // Explicit 422 stops fallback chain; normal thread summarizes cleanly even with slang
+  const cfg: ServerAiConfig = {
+    geminiApiKey: 'gem-key',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    nvidiaApiKey: 'nv-key',
+    nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+    nvidiaModel: DEFAULT_NVIDIA_MODEL,
+  };
+
+  let fallbackCalled = false;
+  await assert.rejects(
+    () =>
+      summarizeThreadServer({
+        sourceText: 'Watch free porn videos on https://www.pornhub.com/view_video.php?viewkey=123',
+        options: { length: 'Normal', language: 'English', focus: '' },
+        config: cfg,
+        geminiCaller: async () => {
+          fallbackCalled = true;
+          return '{}';
+        },
+        nvidiaCaller: async () => {
+          fallbackCalled = true;
+          return '{}';
+        },
+      }),
+    (err: unknown) =>
+      err instanceof AiServiceError &&
+      err.statusCode === 422 &&
+      err.code === 'MATURE_CONTENT_BLOCKED',
+  );
+  assert.equal(fallbackCalled, false);
+
+  let capturedSystemPrompt = '';
+  const normalSummary = await summarizeThreadServer({
+    sourceText: 'Found it interesting af, girls riding plane in TwentiesIndia. People cheered the pilots.',
+    options: { length: 'Normal', language: 'English', focus: '' },
+    config: cfg,
+    geminiCaller: async (p) => {
+      capturedSystemPrompt = p.systemPrompt;
+      return JSON.stringify({
+        title: 'Pilots and Flight Thread',
+        tldr: 'Commenters shared positive reactions to the flight clip.',
+        thread_type: 'discussion',
+        agreement_level: 88,
+        agreement: ['Commenters praised the pilots'],
+        disagreements: [],
+        best_answer: null,
+        mentioned_items: [],
+        key_quotes: [],
+        caveats: [],
+      });
+    },
+  });
+  assert.match(capturedSystemPrompt, /Summarize normal discussions objectively/);
+  assert.equal(normalSummary.summary.title, 'Pilots and Flight Thread');
+});
+
+test('Express endpoints return 422 MATURE_CONTENT_BLOCKED for explicit 18+ content on /api/summarize, /api/ask, and /api/search', async () => {
+  const prevGem = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'dummy-key';
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+
+  try {
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    const summarizeRes = await fetch(`${base}/api/summarize`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+      },
+      body: JSON.stringify({
+        mode: 'text',
+        input: 'Discussion of hardcore porn videos on xvideos.com and cumshot clips.',
+      }),
+    });
+    assert.equal(summarizeRes.status, 422);
+    const summarizeJson = (await summarizeRes.json()) as { error?: string; code?: string };
+    assert.equal(summarizeJson.code, 'MATURE_CONTENT_BLOCKED');
+    assert.equal(summarizeJson.error, MATURE_CONTENT_ERROR_MESSAGE);
+
+    const askRes = await fetch(`${base}/api/ask`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+      },
+      body: JSON.stringify({
+        source_text: 'Thread discussing watch porn free porn sites.',
+        question: 'Which site?',
+      }),
+    });
+    assert.equal(askRes.status, 422);
+    const askJson = (await askRes.json()) as { error?: string; code?: string };
+    assert.equal(askJson.code, 'MATURE_CONTENT_BLOCKED');
+
+    const searchRes = await fetch(`${base}/api/search`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+      },
+      body: JSON.stringify({
+        query: 'hardcore porn video sites',
+      }),
+    });
+    assert.equal(searchRes.status, 422);
+    const searchJson = (await searchRes.json()) as { error?: string; code?: string };
+    assert.equal(searchJson.code, 'MATURE_CONTENT_BLOCKED');
+  } finally {
+    server.close();
+    if (prevGem === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevGem;
+    }
+  }
+});
+
+test('summarizeThreadServer enforces calibrated content_note mature gate when matureMode is false and permits it when true', async () => {
+  const cfg: ServerAiConfig = {
+    geminiApiKey: 'test-gemini',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    nvidiaApiKey: '',
+    nvidiaModel: DEFAULT_NVIDIA_MODEL,
+    nvidiaBaseUrl: '',
+  };
+
+  const matureResponseJson = JSON.stringify({
+    title: 'Mature Surgery Discussion',
+    tldr: 'Thread discusses graphic surgical trauma details.',
+    thread_type: 'discussion',
+    agreement_level: 75,
+    agreement: ['Seek follow-up care'],
+    disagreements: [],
+    best_answer: null,
+    mentioned_items: [],
+    key_quotes: [],
+    caveats: [],
+    content_note: 'mature',
+  });
+
+  await assert.rejects(
+    () =>
+      summarizeThreadServer({
+        sourceText: 'Patient recovery thread without explicit porn keywords.',
+        options: { length: 'Normal', language: 'English', focus: '' },
+        matureMode: false,
+        config: cfg,
+        geminiCaller: async () => matureResponseJson,
+      }),
+    (err: unknown) =>
+      err instanceof AiServiceError &&
+      err.statusCode === 422 &&
+      err.code === 'MATURE_CONTENT_BLOCKED' &&
+      err.message === MATURE_CONTENT_ERROR_MESSAGE,
+  );
+
+  const permitted = await summarizeThreadServer({
+    sourceText: 'Patient recovery thread without explicit porn keywords.',
+    options: { length: 'Normal', language: 'English', focus: '' },
+    matureMode: true,
+    config: cfg,
+    geminiCaller: async () => matureResponseJson,
+  });
+  assert.equal(permitted.summary.title, 'Mature Surgery Discussion');
+  assert.equal(permitted.summary.content_note, 'mature');
+});
+
+test('Held mature thread store holds, resumes via /api/summarize, refuses without matureMode, and discards cleanly', async () => {
+  clearLinkCacheForTests();
+  const prevGem = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+
+  try {
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    const holdId = holdMatureThread({
+      postId: 'over18id',
+      title: 'Over 18 held discussion',
+      source: 'reddit.com',
+      sourceNote: 'Source: reddit.com, read from a public archive',
+      sourceText: 'Clean adult-themed discussion held for confirmation.',
+      images: [],
+      videos: [],
+      estimatedComments: 4,
+    });
+    assert.ok(getHeldMatureThread(holdId));
+
+    // Attempting resume without matureMode while a provider key is set returns 422 MATURE_CONTENT_BLOCKED + holdId
+    process.env.GEMINI_API_KEY = 'dummy-key';
+    const refusedResume = await fetch(`${base}/api/summarize`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+      },
+      body: JSON.stringify({
+        holdId,
+        matureMode: false,
+        length: 'Normal',
+        language: 'English',
+        focus: '',
+      }),
+    });
+    assert.equal(refusedResume.status, 422);
+    const refusedJson = (await refusedResume.json()) as {
+      code?: string;
+      holdId?: string;
+      isMatureTrigger?: boolean;
+    };
+    assert.equal(refusedJson.code, 'MATURE_CONTENT_BLOCKED');
+    assert.equal(refusedJson.holdId, holdId);
+    assert.equal(refusedJson.isMatureTrigger, true);
+
+    // Discarding deletes held thread so subsequent calls return 410
+    const discardRes = await fetch(`${base}/api/fetch-link`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+      },
+      body: JSON.stringify({ action: 'discard', holdId }),
+    });
+    assert.equal(discardRes.status, 200);
+    assert.equal(getHeldMatureThread(holdId), null);
+    assert.equal(discardHeldMatureThread(holdId), false);
+
+    const expiredRes = await fetch(`${base}/api/summarize`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+      },
+      body: JSON.stringify({
+        holdId,
+        matureMode: true,
+        length: 'Normal',
+        language: 'English',
+        focus: '',
+      }),
+    });
+    assert.equal(expiredRes.status, 410);
+  } finally {
+    server.close();
+    if (prevGem === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevGem;
+    }
+  }
+});
+
+test('sanitizeApiKey and readServerAiConfig strip accidental quotes and Bearer prefixes', () => {
+  assert.equal(sanitizeApiKey('  "gsk_abc123"  '), 'gsk_abc123');
+  assert.equal(sanitizeApiKey("'Bearer sk-or-v1-xyz'"), 'sk-or-v1-xyz');
+  assert.equal(sanitizeApiKey('`bearer nvapi-999`'), 'nvapi-999');
+
+  const cfg = readServerAiConfig({
+    GEMINI_API_KEY: '"AIza-test-1"',
+    GROQ_API_KEY: "'Bearer gsk_test_2'",
+    OPENROUTER_API_KEY: '"sk-or-test-3"',
+    NVIDIA_API_KEY: 'Bearer nvapi-test-4',
+    TAVILY_API_KEY: '"tvly-test-5"',
+  });
+  assert.equal(cfg.geminiApiKey, 'AIza-test-1');
+  assert.equal(cfg.groqApiKey, 'gsk_test_2');
+  assert.equal(cfg.openrouterApiKey, 'sk-or-test-3');
+  assert.equal(cfg.nvidiaApiKey, 'nvapi-test-4');
+  assert.equal(cfg.tavilyApiKey, 'tvly-test-5');
+});
+
+test('normalizeOpenRouterModel maps deprecated :free slugs to openrouter/free and createOpenRouterCaller retries free router on 402/404', async () => {
+  assert.equal(normalizeOpenRouterModel('openai/gpt-oss-120b:free'), FREE_OPENROUTER_MODEL);
+  assert.equal(normalizeOpenRouterModel('deepseek/deepseek-r1:free'), FREE_OPENROUTER_MODEL);
+  assert.equal(normalizeOpenRouterModel(undefined), DEFAULT_OPENROUTER_MODEL);
+
+  // 1) openrouter/auto returning 402 Insufficient credits -> retries openrouter/free
+  const seenAuto: string[] = [];
+  const callerFromAuto = createOpenRouterCaller(async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+    seenAuto.push(body.model);
+    if (body.model === DEFAULT_OPENROUTER_MODEL) {
+      return new Response(
+        JSON.stringify({ error: { message: 'This request requires more credits', code: 402 } }),
+        { status: 402 },
+      );
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: '{"ok":"free-router"}' } }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  });
+
+  const out1 = await callerFromAuto(
+    { systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }], jsonMode: true },
+    {
+      geminiApiKey: '',
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      openrouterApiKey: 'sk-or-test',
+      openrouterModel: DEFAULT_OPENROUTER_MODEL,
+      openrouterBaseUrl: DEFAULT_OPENROUTER_BASE_URL,
+      nvidiaApiKey: '',
+      nvidiaModel: DEFAULT_NVIDIA_MODEL,
+      nvidiaBaseUrl: DEFAULT_NVIDIA_BASE_URL,
+    },
+  );
+  assert.equal(out1, '{"ok":"free-router"}');
+  assert.deepEqual(seenAuto, [DEFAULT_OPENROUTER_MODEL, FREE_OPENROUTER_MODEL]);
+
+  // 2) Custom :free model returning 404 -> retries openrouter/free
+  const seenCustom: string[] = [];
+  const callerFromCustomFree = createOpenRouterCaller(async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+    seenCustom.push(body.model);
+    if (body.model === 'some-org/model:free') {
+      return new Response(
+        JSON.stringify({ error: { message: 'This model is unavailable for free', code: 404 } }),
+        { status: 404 },
+      );
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: '{"ok":"custom-free"}' } }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  });
+
+  const out2 = await callerFromCustomFree(
+    { systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }], jsonMode: true },
+    {
+      geminiApiKey: '',
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      openrouterApiKey: 'sk-or-test',
+      openrouterModel: 'some-org/model:free',
+      openrouterBaseUrl: DEFAULT_OPENROUTER_BASE_URL,
+      nvidiaApiKey: '',
+      nvidiaModel: DEFAULT_NVIDIA_MODEL,
+      nvidiaBaseUrl: DEFAULT_NVIDIA_BASE_URL,
+    },
+  );
+  assert.equal(out2, '{"ok":"custom-free"}');
+  assert.deepEqual(seenCustom, ['some-org/model:free', FREE_OPENROUTER_MODEL]);
+});
+
+test('createServerModelCaller distinguishes all-401 invalid API keys from transient provider outages and avoids confusing NVIDIA message', async () => {
+  const groqCaller = createGroqCaller(async () => new Response('{"error":{"code":"invalid_api_key"}}', { status: 401 }));
+  const openrouterCaller = createOpenRouterCaller(async () => new Response('Unauthorized', { status: 401 }));
+  const nvidiaCaller = createNvidiaCaller(async () => new Response('Forbidden', { status: 401 }));
+
+  // NVIDIA non-auth failure uses NVIDIA-specific message (not "Both providers...")
+  const nvidiaUnavailableCaller = createNvidiaCaller(async () => new Response('Down', { status: 503 }));
+  await assert.rejects(
+    () =>
+      nvidiaUnavailableCaller(
+        { systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }] },
+        {
+          geminiApiKey: '',
+          geminiModel: DEFAULT_GEMINI_MODEL,
+          nvidiaApiKey: 'nv-key',
+          nvidiaModel: DEFAULT_NVIDIA_MODEL,
+          nvidiaBaseUrl: DEFAULT_NVIDIA_BASE_URL,
+        },
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof AiServiceError);
+      assert.match(err.message, /NVIDIA is temporarily unavailable right now/);
+      assert.doesNotMatch(err.message, /Both providers/);
+      return true;
+    },
+  );
+
+  const cfg: ServerAiConfig = {
+    geminiApiKey: 'bad-gem',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    groqApiKey: 'bad-groq',
+    groqModel: DEFAULT_GROQ_MODEL,
+    groqBaseUrl: DEFAULT_GROQ_BASE_URL,
+    openrouterApiKey: 'bad-or',
+    openrouterModel: DEFAULT_OPENROUTER_MODEL,
+    openrouterBaseUrl: DEFAULT_OPENROUTER_BASE_URL,
+    nvidiaApiKey: 'bad-nv',
+    nvidiaModel: DEFAULT_NVIDIA_MODEL,
+    nvidiaBaseUrl: DEFAULT_NVIDIA_BASE_URL,
+  };
+
+  // When all configured providers fail with INVALID_API_KEY (401/403), report rejected API keys clearly
+  const allInvalidCaller = createServerModelCaller({
+    config: cfg,
+    geminiCaller: createGeminiCaller(async () => {
+      const err = new Error('API_KEY_INVALID') as Error & { status?: number };
+      err.status = 401;
+      throw err;
+    }),
+    groqCaller,
+    openrouterCaller,
+    nvidiaCaller,
+  });
+
+  await assert.rejects(
+    () =>
+      allInvalidCaller({
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        jsonMode: true,
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof AiServiceError);
+      assert.equal(err.statusCode, 502);
+      assert.equal(err.code, 'INVALID_API_KEY');
+      assert.match(err.message, /API keys were rejected \(401\/403\)/);
+      return true;
+    },
+  );
+
+  // When Groq fails with 401 but OpenRouter succeeds, fallback seamlessly returns OpenRouter result
+  const groq401OpenRouterOk = createServerModelCaller({
+    config: { ...cfg, geminiApiKey: '' },
+    groqCaller,
+    openrouterCaller: async () => '{"ok":"fallback-openrouter"}',
+    nvidiaCaller,
+  });
+  const recovered = await groq401OpenRouterOk({
+    systemPrompt: 'sys',
+    messages: [{ role: 'user', content: 'hi' }],
+    jsonMode: true,
+  });
+  assert.equal(recovered.provider, 'OpenRouter');
+  assert.equal(recovered.text, '{"ok":"fallback-openrouter"}');
+});
+
+
